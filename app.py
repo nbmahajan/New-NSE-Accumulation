@@ -755,7 +755,14 @@ class Handler(BaseHTTPRequestHandler):
         if urlsplit(self.path).path=='/api/state':
             try:
                 requested=parse_qs(urlsplit(self.path).query).get('as_of',[None])[0]
-                return self.send(200,summary(day(requested) if requested else None))
+                payload=summary(day(requested) if requested else None)
+                # A state request can read the empty database just before the
+                # startup Drive restore atomically replaces it. If the restore
+                # has finished by the time the response is assembled, read once
+                # more so the browser receives the restored market state.
+                if not payload['cash'].get('latest') and (payload.get('job',{}).get('message') or '').startswith('Saved Drive market file loaded'):
+                    payload=summary(day(requested) if requested else None)
+                return self.send(200,payload)
             except ValueError as e:return self.send(400,{'error':str(e)})
         if urlsplit(self.path).path=='/api/symbol-history':
             try:
