@@ -192,16 +192,13 @@ def market_price_moves(app, results, asof, latest):
         target = asof
         if latest and asof < latest:
             target = (c.execute('SELECT MIN(day) FROM cash WHERE day>?', (asof,)).fetchone() or [None])[0] or asof
-        prior_day = (c.execute('SELECT MAX(day) FROM cash WHERE day<?', (target,)).fetchone() or [None])[0]
-        if not prior_day:
-            return {}
-        current = {r['symbol']: r['close'] for r in c.execute('SELECT symbol,close FROM cash WHERE day=?', (target,))}
-        previous = {r['symbol']: r['close'] for r in c.execute('SELECT symbol,close FROM cash WHERE day=?', (prior_day,))}
+        rows = c.execute("SELECT current.symbol,current.day AS price_day,current.close AS price,prior.day AS comparison_day,prior.close AS comparison_close FROM cash AS current LEFT JOIN cash AS prior ON prior.symbol=current.symbol AND prior.day=(SELECT MAX(p.day) FROM cash AS p WHERE p.symbol=current.symbol AND p.day<current.day) WHERE current.day=?", (target,)).fetchall()
     moves = {}
-    for row in results:
-        symbol = row['symbol']; price = current.get(symbol); before = previous.get(symbol)
-        if price and before:
-            moves[symbol] = dict(price=price, change_pct=round((price / before - 1) * 100, 8), price_day=target, comparison_day=prior_day)
+    symbols = {row['symbol'] for row in results}
+    for row in rows:
+        symbol = row['symbol']; price = row['price']; before = row['comparison_close']
+        if symbol in symbols and price and before:
+            moves[symbol] = dict(price=price, change_pct=round((price / before - 1) * 100, 8), price_day=row['price_day'], comparison_day=row['comparison_day'])
     return moves
 
 def analyse(app):
