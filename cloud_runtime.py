@@ -83,7 +83,14 @@ def make_snapshot(app,destination=None):
         db=Path(work)/'research.db'
         target=sqlite3.connect(db,uri=True)
         try:
+            # Keep SQLite's working set below the memory limit on small hosted instances.
+            target.execute('PRAGMA temp_store=FILE')
+            target.execute('PRAGMA cache_spill=ON')
+            target.execute('PRAGMA main.cache_size=-8192')
+            target.execute('PRAGMA main.mmap_size=0')
             target.execute('ATTACH DATABASE ? AS full',(app.DB.resolve().as_uri()+'?mode=ro',))
+            target.execute('PRAGMA full.cache_size=-8192')
+            target.execute('PRAGMA full.mmap_size=0')
             names={r[0] for r in target.execute("SELECT name FROM full.sqlite_master WHERE type='table'")}
             required={'cash','derivatives','settings','equities','files','nse_downloads','contract_lots'}
             if not required<=names:raise ValueError('Local database is missing market tables; reopen the dashboard to update it.')
@@ -95,7 +102,11 @@ def make_snapshot(app,destination=None):
             cutoff=dates[max(0,len(dates)-120)]
             fo=[r[0] for r in target.execute('SELECT DISTINCT day FROM full.derivatives ORDER BY day DESC LIMIT 120')]
             derivative_cutoff=min(fo) if fo else dates[-1]
-            target.execute('INSERT INTO cash SELECT symbol,day,open,high,low,close,volume,turnover,delivery,delivery_pct FROM (SELECT *,ROW_NUMBER() OVER(PARTITION BY symbol ORDER BY day DESC) n FROM full.cash) WHERE n<=120')
+            # Use the (symbol, day) primary-key index to fetch each symbol's newest
+            # 120 sessions. A global ROW_NUMBER sort of the full cash table can
+            # exhaust the memory available to a free hosted instance.
+            for (symbol,) in target.execute('SELECT DISTINCT symbol FROM full.cash ORDER BY symbol'):
+                target.execute('INSERT INTO cash SELECT symbol,day,open,high,low,close,volume,turnover,delivery,delivery_pct FROM full.cash WHERE symbol=? ORDER BY day DESC LIMIT 120',(symbol,))
             target.execute('INSERT INTO derivatives SELECT * FROM full.derivatives WHERE day>=?',(derivative_cutoff,))
             target.execute('INSERT INTO contract_lots SELECT * FROM full.contract_lots WHERE day>=?',(derivative_cutoff,))
             target.execute('INSERT INTO equities SELECT * FROM full.equities')
