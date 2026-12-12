@@ -1,0 +1,19 @@
+# One standalone service serves the dashboard and API from this repository.
+services:
+  - type: web
+    name: new-nse-accumulation
+    branch: main
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python app.py --no-browser
+    healthCheckPath: /health
+    envVars:
+      - key: NSE_DEPLOYMENT
+        value: render
+      - key: NSE_DASHBOARD_PASSWORD
+        sync: false
+      - key: NSE_SESSION_SECRET
+        generateValue: true
+      - key: NSE_DRIVE_FILE_ID
+        value: 1MeQ-K-t7KjuGPssnyYmbdjLz4_sxtLZ3

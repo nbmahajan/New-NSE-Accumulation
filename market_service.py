@@ -1,0 +1,217 @@
+"""Build all-stock cash and derivatives views from stored NSE reports."""
+from collections import defaultdict
+from statistics import mean, median
+
+
+def _delivered_value(row):
+    try:
+        volume = float(row['volume'] or 0)
+        if volume <= 0:
+            return None
+        return float(row['turnover'] or 0) * 100_000 * float(row['delivery'] or 0) / volume
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def _cash_metrics(history):
+    current = history[-1] if history else None
+    if not current:
+        return dict(delivery_value_cr=None, delivery_ratio=None)
+    recent = history[-5:]
+    recent_values = [_delivered_value(row) for row in recent]
+    delivery_value = round(sum(recent_values) / 10_000_000, 3) if len(recent_values) == 5 and all(v is not None for v in recent_values) else None
+    activity = None
+    if len(history) >= 65 and len(recent_values) == 5 and all(v is not None for v in recent_values):
+        baseline = [_delivered_value(row) for row in history[-65:-5]]
+        if len(baseline) == 60 and all(v is not None for v in baseline):
+            typical = median(baseline)
+            if typical > 0:
+                activity = round(mean(recent_values) / typical, 3)
+    return dict(delivery_value_cr=delivery_value, delivery_ratio=activity)
+
+
+def _derivative_metrics(symbol, asof, spot, by_day, cash_days, lots):
+    today = by_day.get(asof, [])
+    futures = [r for r in today if r['kind'] == 'FUT' and r['expiry'] > asof and r['volume'] > 0 and r['oi'] > 0]
+    options = [r for r in today if r['kind'] == 'OPT' and r['expiry'] > asof and r['volume'] > 0 and r['oi'] > 0 and r['close'] > 0]
+    future_result = None
+    if futures:
+        futures.sort(key=lambda r: r['expiry'])
+        nearest = futures[0]
+        future_result = dict(expiry=nearest['expiry'], oi=nearest['oi'], oi_change=None)
+        if len(cash_days) >= 6:
+            reference_day = cash_days[-6]
+            prior = {r['expiry']: r for r in by_day.get(reference_day, []) if r['kind'] == 'FUT' and r['oi'] > 0}
+            expiries = sorted({r['expiry'] for r in futures})[:3]
+            current_by_expiry = {r['expiry']: r for r in futures}
+            comparable = []
+            for expiry in expiries:
+                old = prior.get(expiry)
+                new = current_by_expiry.get(expiry)
+                if not old or not new:
+                    continue
+                old_lot = lots.get((reference_day, expiry))
+                new_lot = lots.get((asof, expiry))
+                if old_lot and new_lot and old_lot != new_lot:
+                    continue
+                comparable.append((old, new))
+            old_total = sum(old['oi'] for old, _ in comparable)
+            new_total = sum(new['oi'] for _, new in comparable)
+            if old_total > 0:
+                future_result['oi_change'] = round((new_total / old_total - 1) * 100, 2)
+
+    option_result = None
+    if spot and spot > 0:
+        eligible = []
+        for row in options:
+            days_to_expiry = (row['expiry_date'] - row['trade_date']).days if 'expiry_date' in row and 'trade_date' in row else None
+            if days_to_expiry is None:
+                from datetime import date
+                days_to_expiry = (date.fromisoformat(row['expiry']) - date.fromisoformat(asof)).days
+            if abs(row['strike'] / spot - 1) <= .10 and 2 <= days_to_expiry <= 90:
+                eligible.append(row)
+        if eligible:
+            expiry = min(r['expiry'] for r in eligible)
+            near = [r for r in eligible if r['expiry'] == expiry]
+            calls_oi = sum(r['oi'] for r in near if r['side'] == 'CE')
+            puts_oi = sum(r['oi'] for r in near if r['side'] == 'PE')
+            calls_volume = sum(r['volume'] for r in near if r['side'] == 'CE')
+            puts_volume = sum(r['volume'] for r in near if r['side'] == 'PE')
+            option_result = dict(
+                expiry=expiry,
+                contracts=len(near),
+                put_call_oi=round(puts_oi / calls_oi, 2) if calls_oi > 0 else None,
+                put_call_volume=round(puts_volume / calls_volume, 2) if calls_volume > 0 else None,
+                call_oi=calls_oi,
+                put_oi=puts_oi,
+            )
+    return future_result, option_result
+
+
+def _build_row(symbol, company, asof, history, derivative_rows, cash_days, lots):
+    history = [row for row in history if row['day'] <= asof]
+    current = history[-1] if history and history[-1]['day'] == asof else None
+    cash_metrics = _cash_metrics(history) if current else dict(delivery_value_cr=None, delivery_ratio=None)
+    by_day = defaultdict(list)
+    for row in derivative_rows:
+        if row['day'] <= asof:
+            by_day[row['day']].append(row)
+    future_result, option_result = _derivative_metrics(
+        symbol, asof, current['close'] if current else None, by_day,
+        [day for day in cash_days if day <= asof], lots,
+    )
+    coverage = []
+    if current:
+        coverage.append('Cash')
+    if future_result:
+        coverage.append('futures')
+    if option_result:
+        coverage.append('options')
+    row = dict(
+        symbol=symbol,
+        company=company or '',
+        day=asof,
+        close=current['close'] if current else None,
+        market_data={k: current.get(k) if current else None for k in ('open', 'high', 'low', 'volume', 'turnover', 'delivery', 'delivery_pct')},
+        futures=future_result,
+        options=option_result,
+        delivery_value_cr=cash_metrics['delivery_value_cr'],
+        delivery_ratio=cash_metrics['delivery_ratio'],
+        coverage=' + '.join(coverage) if coverage else 'Unavailable',
+    )
+    return row
+
+
+def build_results(app, asof):
+    with app.connect() as c:
+        cash_days = [r[0] for r in c.execute('SELECT DISTINCT day FROM cash WHERE day<=? ORDER BY day', (asof,))]
+        if asof not in cash_days:
+            raise ValueError('Choose a stored cash-market date available in this dashboard copy.')
+        idx = cash_days.index(asof)
+        cash_window_days = cash_days[max(0, idx - 64):idx + 1]
+        derivative_window_days = cash_days[max(0, idx - 5):idx + 1]
+        first_cash_day = cash_window_days[0]
+        cash_rows = [dict(r) for r in c.execute('SELECT * FROM cash WHERE day>=? AND day<=? ORDER BY symbol,day', (first_cash_day, asof))]
+        cash_by_symbol = defaultdict(list)
+        for row in cash_rows:
+            cash_by_symbol[row['symbol']].append(row)
+        derivative_rows = [dict(r) for r in c.execute('SELECT * FROM derivatives WHERE day>=? AND day<=? ORDER BY symbol,day,kind,expiry', (derivative_window_days[0], asof))]
+        derivatives_by_symbol = defaultdict(list)
+        for row in derivative_rows:
+            derivatives_by_symbol[row['symbol']].append(row)
+        lots_by_symbol = defaultdict(dict)
+        for row in c.execute('SELECT symbol,day,expiry,lot FROM contract_lots WHERE day>=? AND day<=?', (derivative_window_days[0], asof)):
+            lots_by_symbol[row['symbol']][(row['day'], row['expiry'])] = row['lot']
+        equities = {r['symbol']: r['name'] for r in c.execute('SELECT symbol,name FROM equities WHERE listed IS NULL OR listed<=?', (asof,))}
+        if equities:
+            symbols = set(equities)
+        else:
+            symbols = {r['symbol'] for r in c.execute('SELECT DISTINCT symbol FROM cash WHERE day<=?', (asof,))}
+        symbols.update(symbol for symbol, rows in cash_by_symbol.items() if rows)
+        revision_row = c.execute("SELECT value FROM settings WHERE key='data_revision'").fetchone()
+    results = []
+    days_for_change = derivative_window_days
+    for symbol in sorted(symbols):
+        history = cash_by_symbol.get(symbol, [])
+        results.append(_build_row(symbol, equities.get(symbol, ''), asof, history, derivatives_by_symbol.get(symbol, []), days_for_change, lots_by_symbol.get(symbol, {})))
+    return results, cash_days, int(revision_row[0]) if revision_row else 0
+
+
+def symbol_history(app, symbol):
+    symbol = str(symbol or '').strip().upper()
+    if not symbol:
+        raise ValueError('Enter an NSE symbol.')
+    with app.connect() as c:
+        history = [dict(r) for r in c.execute('SELECT * FROM cash WHERE symbol=? ORDER BY day', (symbol,))]
+        if not history:
+            raise ValueError(f'No cash-market history found for {symbol}.')
+        all_days = [r[0] for r in c.execute('SELECT DISTINCT day FROM cash ORDER BY day')]
+        start_index = max(0, len(history) - 180)
+        history = history[start_index:]
+        start_day = history[0]['day']
+        derivative_rows = [dict(r) for r in c.execute('SELECT * FROM derivatives WHERE symbol=? AND day>=? ORDER BY day,kind,expiry', (symbol, start_day))]
+        lots = {(r['day'], r['expiry']): r['lot'] for r in c.execute('SELECT day,expiry,lot FROM contract_lots WHERE symbol=? AND day>=?', (symbol, start_day))}
+        company_row = c.execute('SELECT name FROM equities WHERE symbol=?', (symbol,)).fetchone()
+    derivatives_by_day = defaultdict(list)
+    for row in derivative_rows:
+        derivatives_by_day[row['day']].append(row)
+    rows = []
+    days = [d for d in all_days if start_day <= d <= history[-1]['day']]
+    for i, cash_row in enumerate(history):
+        asof = cash_row['day']
+        cash_window = history[max(0, i - 64):i + 1]
+        result = _build_row(symbol, company_row[0] if company_row else '', asof, cash_window, derivative_rows, days[:days.index(asof) + 1], lots)
+        rows.append(result | {'history_reconstructed': True, 'market_data': {k: cash_row.get(k) for k in ('open', 'high', 'low', 'volume', 'turnover', 'delivery', 'delivery_pct')}})
+    return dict(symbol=symbol, rows=rows, history_reconstructed=True, range_limited=bool(app.HOSTED), first=rows[0]['day'] if rows else None, last=rows[-1]['day'] if rows else None)
+
+
+def market_price_moves(app, results, asof, latest):
+    if not asof or not results:
+        return {}
+    with app.connect() as c:
+        target = asof
+        if latest and asof < latest:
+            target = (c.execute('SELECT MIN(day) FROM cash WHERE day>?', (asof,)).fetchone() or [None])[0] or asof
+        prior_day = (c.execute('SELECT MAX(day) FROM cash WHERE day<?', (target,)).fetchone() or [None])[0]
+        if not prior_day:
+            return {}
+        current = {r['symbol']: r['close'] for r in c.execute('SELECT symbol,close FROM cash WHERE day=?', (target,))}
+        previous = {r['symbol']: r['close'] for r in c.execute('SELECT symbol,close FROM cash WHERE day=?', (prior_day,))}
+    moves = {}
+    for row in results:
+        symbol = row['symbol']; price = current.get(symbol); before = previous.get(symbol)
+        if price and before:
+            moves[symbol] = dict(price=price, change_pct=round((price / before - 1) * 100, 8), price_day=target, comparison_day=prior_day)
+    return moves
+
+def analyse(app):
+    with app.connect() as c:
+        latest = c.execute('SELECT MAX(day) FROM cash').fetchone()[0]
+    if not latest:
+        raise ValueError('Download or import cash data first.')
+    results, _, _ = build_results(app, latest)
+    app.log(f'Market metrics refreshed · {len(results):,} stocks · {latest}.')
+
+
+def download_reports(app, start, end, recheck_existing=False):
+    app.download(start, end, recheck_existing=recheck_existing)
