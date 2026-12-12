@@ -14,6 +14,9 @@ LOCK = threading.Lock()
 JOB = {'running': False, 'message': 'Ready', 'log': [], 'error': None}
 PORT = int(os.environ.get('PORT','10000') if HOSTED else '8766')
 ACCESS = cloud_access.Access(HOSTED)
+DOWNLOAD_TICKETS = {}
+DOWNLOAD_TICKETS_LOCK = threading.Lock()
+DOWNLOAD_TICKET_TTL = 300
 NSE_INDEX_CACHE = {'fetched_monotonic': 0.0, 'payload': None}
 NSE_INDEX_CACHE_LOCK = threading.Lock()
 NSE_MARKET_SESSION_CACHE = {'fetched_monotonic': 0.0, 'payload': None}
@@ -27,6 +30,19 @@ NSE_EQUITY_SESSION_LOCK = threading.Lock()
 NSE_EQUITY_SESSION = {'expires': 0.0, 'cookie': '', 'generation':0}
 NSE_INDEX_API = 'https://www.nseindia.in/api/NextApi/apiClient/marketWatchApi?functionName='
 NSE_EQUITY_QUOTE_API = 'https://www.nseindia.in/api/NextApi/apiClient/GetQuoteApi?functionName=getSymbolData&marketType=N&series=EQ&symbol='
+
+def create_download_ticket():
+    now=time.monotonic();ticket=secrets.token_urlsafe(32)
+    with DOWNLOAD_TICKETS_LOCK:
+        for key,expires in list(DOWNLOAD_TICKETS.items()):
+            if expires<=now:DOWNLOAD_TICKETS.pop(key,None)
+        if len(DOWNLOAD_TICKETS)>=100:DOWNLOAD_TICKETS.pop(next(iter(DOWNLOAD_TICKETS)))
+        DOWNLOAD_TICKETS[ticket]=now+DOWNLOAD_TICKET_TTL
+    return ticket
+
+def consume_download_ticket(ticket):
+    with DOWNLOAD_TICKETS_LOCK:expires=DOWNLOAD_TICKETS.pop(ticket,None)
+    return expires is not None and expires>time.monotonic()
 
 class ClosingConnection(sqlite3.Connection):
     def __exit__(self, *args):
@@ -790,6 +806,17 @@ class Handler(BaseHTTPRequestHandler):
                 body=json.loads(self.rfile.read(length));token=ACCESS.login(body.get('password',''))
                 return self.send(200,{'token':token})
             except (ValueError,TypeError):return self.send(401,{'error':'Sign-in failed. Check the password, or wait one minute after repeated attempts.'})
+        if self.path=='/api/cloud/file':
+            if not self.local():return self.send(403,{'error':'Download request origin is not allowed.'})
+            try:
+                length=int(self.headers.get('Content-Length','0'))
+                if not 1<=length<=1024:raise ValueError('Invalid download request.')
+                from urllib.parse import parse_qs
+                form=parse_qs(self.rfile.read(length).decode('ascii','strict'))
+                ticket=form.get('ticket',[''])[0]
+            except (ValueError,UnicodeDecodeError):return self.send(400,{'error':'Invalid download request. Please start the download again.'})
+            if not consume_download_ticket(ticket):return self.send(403,{'error':'The download link expired or was already used. Start the download again.'})
+            return self.send_file(DATA/'cloud-market.zip','NSE Cloud Market.zip')
         if not self.authorized():return self.send(401,{'error':'Sign in to your research dashboard.'})
         if not self.local() or self.headers.get('X-Local-Token')!=TOKEN: return self.send(403,{'error':'Refresh the local dashboard and retry.'})
         try:
@@ -813,7 +840,10 @@ class Handler(BaseHTTPRequestHandler):
                 run_job(import_action)
             else:
                 body=json.loads(payload or b'{}')
-                if self.path=='/api/cloud-export':run_job(lambda:cloud_runtime.make_snapshot(__import__(__name__)))
+                if self.path=='/api/cloud-download-ticket':
+                    if not (DATA/'cloud-market.zip').exists():raise ValueError('Prepare the market file first.')
+                    return self.send(200,{'ticket':create_download_ticket()})
+                elif self.path=='/api/cloud-export':run_job(lambda:cloud_runtime.make_snapshot(__import__(__name__)))
                 elif self.path=='/api/cloud-refresh':
                     if not HOSTED:raise ValueError('Drive restore is available in hosted mode. The laptop master is never replaced by a cloud snapshot.')
                     run_job(lambda:cloud_runtime.refresh_drive(__import__(__name__),body.get('discard_temporary') is True))
