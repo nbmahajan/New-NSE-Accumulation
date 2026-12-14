@@ -785,7 +785,7 @@ class Handler(BaseHTTPRequestHandler):
                 latest=c.execute('SELECT MAX(day) FROM cash').fetchone()[0]
                 symbols=[r[0] for r in c.execute("SELECT DISTINCT symbol FROM cash WHERE day=? AND symbol IS NOT NULL AND TRIM(symbol)<>'' ORDER BY symbol COLLATE NOCASE",(latest,))] if latest else []
             return self.send(200,{'symbols':symbols,'as_of':latest})
-        if self.path=='/api/cloud/file':return self.send_file(DATA/'cloud-market.zip','NSE Cloud Market.zip')
+        if self.path=='/api/cloud/file':return self.send_file(DATA/'cloud-market.zip','New NSE Market.zip')
         if self.path=='/api/portfolio':return self.send(200,cloud_runtime.portfolio(__import__(__name__)))
         if self.path=='/api/reports':
             with connect() as c:
@@ -850,7 +850,7 @@ class Handler(BaseHTTPRequestHandler):
                 ticket=form.get('ticket',[''])[0]
             except (ValueError,UnicodeDecodeError):return self.send(400,{'error':'Invalid download request. Please start the download again.'})
             if not consume_download_ticket(ticket):return self.send(403,{'error':'The download link expired or was already used. Start the download again.'})
-            return self.send_file(DATA/'cloud-market.zip','NSE Cloud Market.zip')
+            return self.send_file(DATA/'cloud-market.zip','New NSE Market.zip')
         if not self.authorized():return self.send(401,{'error':'Sign in to your research dashboard.'})
         if not self.local() or self.headers.get('X-Local-Token')!=TOKEN: return self.send(403,{'error':'Refresh the local dashboard and retry.'})
         try:
