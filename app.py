@@ -763,8 +763,9 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError as e:return self.send(400,{'error':str(e)})
         if self.path=='/api/symbols':
             with connect() as c:
-                symbols=[r[0] for r in c.execute("SELECT DISTINCT symbol FROM cash WHERE symbol IS NOT NULL AND TRIM(symbol)<>'' ORDER BY symbol COLLATE NOCASE")]
-            return self.send(200,{'symbols':symbols})
+                latest=c.execute('SELECT MAX(day) FROM cash').fetchone()[0]
+                symbols=[r[0] for r in c.execute("SELECT DISTINCT symbol FROM cash WHERE day=? AND symbol IS NOT NULL AND TRIM(symbol)<>'' ORDER BY symbol COLLATE NOCASE",(latest,))] if latest else []
+            return self.send(200,{'symbols':symbols,'as_of':latest})
         if self.path=='/api/cloud/file':return self.send_file(DATA/'cloud-market.zip','NSE Cloud Market.zip')
         if self.path=='/api/portfolio':return self.send(200,cloud_runtime.portfolio(__import__(__name__)))
         from urllib.parse import parse_qs,urlsplit
