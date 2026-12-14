@@ -131,29 +131,26 @@ def build_results(app, asof):
         cash_window_days = cash_days[max(0, idx - 64):idx + 1]
         derivative_window_days = cash_days[max(0, idx - 5):idx + 1]
         first_cash_day = cash_window_days[0]
-        cash_rows = [dict(r) for r in c.execute('SELECT * FROM cash WHERE day>=? AND day<=? ORDER BY symbol,day', (first_cash_day, asof))]
-        cash_by_symbol = defaultdict(list)
-        for row in cash_rows:
-            cash_by_symbol[row['symbol']].append(row)
-        derivative_rows = [dict(r) for r in c.execute('SELECT * FROM derivatives WHERE day>=? AND day<=? ORDER BY symbol,day,kind,expiry', (derivative_window_days[0], asof))]
-        derivatives_by_symbol = defaultdict(list)
-        for row in derivative_rows:
-            derivatives_by_symbol[row['symbol']].append(row)
-        lots_by_symbol = defaultdict(dict)
-        for row in c.execute('SELECT symbol,day,expiry,lot FROM contract_lots WHERE day>=? AND day<=?', (derivative_window_days[0], asof)):
-            lots_by_symbol[row['symbol']][(row['day'], row['expiry'])] = row['lot']
         equities = {r['symbol']: r['name'] for r in c.execute('SELECT symbol,name FROM equities WHERE listed IS NULL OR listed<=?', (asof,))}
         if equities:
             symbols = set(equities)
         else:
             symbols = {r['symbol'] for r in c.execute('SELECT DISTINCT symbol FROM cash WHERE day<=?', (asof,))}
-        symbols.update(symbol for symbol, rows in cash_by_symbol.items() if rows)
+        symbols.update(r[0] for r in c.execute('SELECT DISTINCT symbol FROM cash WHERE day>=? AND day<=?', (first_cash_day, asof)))
         revision_row = c.execute("SELECT value FROM settings WHERE key='data_revision'").fetchone()
-    results = []
-    days_for_change = derivative_window_days
-    for symbol in sorted(symbols):
-        history = cash_by_symbol.get(symbol, [])
-        results.append(_build_row(symbol, equities.get(symbol, ''), asof, history, derivatives_by_symbol.get(symbol, []), days_for_change, lots_by_symbol.get(symbol, {})))
+        results = []
+        days_for_change = derivative_window_days
+        for symbol in sorted(symbols):
+            history = [dict(r) for r in c.execute(
+                'SELECT * FROM cash WHERE symbol=? AND day>=? AND day<=? ORDER BY day',
+                (symbol, first_cash_day, asof))]
+            derivative_rows = [dict(r) for r in c.execute(
+                'SELECT * FROM derivatives WHERE symbol=? AND day>=? AND day<=? ORDER BY day,kind,expiry',
+                (symbol, derivative_window_days[0], asof))]
+            lots = {(r['day'], r['expiry']): r['lot'] for r in c.execute(
+                'SELECT day,expiry,lot FROM contract_lots WHERE symbol=? AND day>=? AND day<=?',
+                (symbol, derivative_window_days[0], asof))}
+            results.append(_build_row(symbol, equities.get(symbol, ''), asof, history, derivative_rows, days_for_change, lots))
     return results, cash_days, int(revision_row[0]) if revision_row else 0
 
 

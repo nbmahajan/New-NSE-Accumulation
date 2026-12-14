@@ -446,100 +446,114 @@ def run_job(action):
 def parse_file(payload, filename, expected=None, receipt=None, replace_existing=False):
     if receipt and (receipt.get('bytes') != len(payload) or receipt.get('sha256') != hashlib.sha256(payload).hexdigest()):
         raise ValueError('Downloaded report changed before import; no data was changed.')
+    archive = None
+    source = io.BytesIO(payload)
     if payload[:2] == b'PK':
-        with zipfile.ZipFile(io.BytesIO(payload)) as z:
-            names = [n for n in z.namelist() if n.lower().endswith('.csv')]
-            if len(names) != 1: raise ValueError('ZIP must contain exactly one bhavcopy CSV.')
-            info = z.getinfo(names[0])
-            if info.file_size > 180_000_000: raise ValueError('Uncompressed file is too large.')
-            payload = z.read(names[0])
-    text = payload.decode('utf-8-sig')
-    reader = csv.DictReader(io.StringIO(text))
-    fields = {str(f).strip().upper() for f in (reader.fieldnames or [])}
-    if 'NAME OF COMPANY' in fields and 'ISIN NUMBER' in fields and 'SYMBOL' in fields:
-        records=[]
-        for raw in reader:
-            r={str(k).strip().upper():str(v or '').strip() for k,v in raw.items() if k}
-            if r.get('SERIES')=='EQ' and r.get('SYMBOL') and r.get('ISIN NUMBER','').startswith('INE'):
-                records.append((r['SYMBOL'],r['NAME OF COMPANY'],r['ISIN NUMBER'],day(r['DATE OF LISTING'])))
-        if not records: raise ValueError('No ordinary EQ shares in the equity master file.')
+        archive = zipfile.ZipFile(source)
+        names = [n for n in archive.namelist() if n.lower().endswith('.csv')]
+        if len(names) != 1:
+            archive.close()
+            raise ValueError('ZIP must contain exactly one bhavcopy CSV.')
+        info = archive.getinfo(names[0])
+        if info.file_size > 180_000_000:
+            archive.close()
+            raise ValueError('Uncompressed file is too large.')
+        source = archive.open(names[0])
+    text_stream = io.TextIOWrapper(source, encoding='utf-8-sig', newline='')
+    try:
+        reader = csv.DictReader(text_stream)
+        fields = {str(f).strip().upper() for f in (reader.fieldnames or [])}
+        if 'NAME OF COMPANY' in fields and 'ISIN NUMBER' in fields and 'SYMBOL' in fields:
+            records=[]
+            for raw in reader:
+                r={str(k).strip().upper():str(v or '').strip() for k,v in raw.items() if k}
+                if r.get('SERIES')=='EQ' and r.get('SYMBOL') and r.get('ISIN NUMBER','').startswith('INE'):
+                    records.append((r['SYMBOL'],r['NAME OF COMPANY'],r['ISIN NUMBER'],day(r['DATE OF LISTING'])))
+            if not records: raise ValueError('No ordinary EQ shares in the equity master file.')
+            with connect() as c:
+                c.execute('DELETE FROM equities')
+                c.executemany('INSERT INTO equities VALUES(?,?,?,?)',records)
+                c.execute('INSERT OR REPLACE INTO settings VALUES(?,?)',('equity_master_date',ist_today().isoformat()))
+                touch_data(c)
+            return 'equity master',ist_today().isoformat(),len(records)
+        is_cash = 'DELIV_QTY' in fields and 'SYMBOL' in fields
+        is_fo = ('FININSTRMTP' in fields and 'OPNINTRST' in fields) or ('INSTRUMENT' in fields and 'OPEN_INT' in fields)
+        if not is_cash and not is_fo:
+            raise ValueError('Unsupported file. Use NSE full cash + delivery CSV, or F&O UDiFF ZIP/CSV (legacy F&O CSV is also supported).')
+        segment = 'cash' if is_cash else 'fo'
+        days, parsed_dates = set(), {}
+        row_batch, lot_batch, records = [], [], 0
+        def report_day(value):
+            if value not in parsed_dates: parsed_dates[value] = day(value)
+            return parsed_dates[value]
+        table = 'cash' if is_cash else 'derivatives'
+        insert_sql = ('INSERT OR REPLACE INTO cash VALUES(?,?,?,?,?,?,?,?,?,?)' if is_cash
+            else 'INSERT OR REPLACE INTO derivatives VALUES(?,?,?,?,?,?,?,?,?,?,?)')
         with connect() as c:
-            c.execute('DELETE FROM equities')
-            c.executemany('INSERT INTO equities VALUES(?,?,?,?)',records)
-            c.execute('INSERT OR REPLACE INTO settings VALUES(?,?)',('equity_master_date',ist_today().isoformat()))
+            if replace_existing:
+                if is_cash: c.execute('DELETE FROM cash WHERE day=?',(expected,))
+                else:
+                    c.execute('DELETE FROM derivatives WHERE day=?',(expected,))
+                    c.execute('DELETE FROM contract_lots WHERE day=?',(expected,))
+            for line, raw in enumerate(reader, 2):
+                r = {str(k).strip().upper(): (v.strip() if isinstance(v,str) else v) for k,v in raw.items() if k}
+                if not any(r.values()): continue
+                try:
+                    if is_cash:
+                        if r.get('SERIES') != 'EQ': continue
+                        d, symbol = report_day(r['DATE1']), r['SYMBOL']
+                        vals = [number(r.get(k)) for k in ('OPEN_PRICE','HIGH_PRICE','LOW_PRICE','CLOSE_PRICE','TTL_TRD_QNTY','TURNOVER_LACS','DELIV_QTY','DELIV_PER')]
+                        if any(x is None for x in vals[:6]): raise ValueError('Missing required price/volume')
+                        if vals[4]==0 and min(vals[:4])<=0: continue
+                        if min(vals[:4]) <= 0 or vals[1] < vals[2] or vals[4] < 0 or vals[5] < 0: raise ValueError('Invalid price/volume')
+                        row_batch.append((symbol,d,*vals))
+                    else:
+                        kind_raw = r.get('FININSTRMTP', r.get('INSTRUMENT'))
+                        if kind_raw in ('STF','SF','FUTSTK'): kind = 'FUT'
+                        elif kind_raw in ('STO','SO','OPTSTK'): kind = 'OPT'
+                        else: continue
+                        d = report_day(r.get('TRADDT', r.get('TIMESTAMP')))
+                        symbol = r.get('TCKRSYMB', r.get('SYMBOL'))
+                        expiry = report_day(r.get('XPRYDT', r.get('EXPIRY_DT')))
+                        side = r.get('OPTNTP', r.get('OPTION_TYP','')) if kind == 'OPT' else ''
+                        strike = number(r.get('STRKPRIC',r.get('STRIKE_PR')),0) if kind == 'OPT' else 0
+                        if kind == 'OPT' and (side not in ('CE','PE') or strike <= 0): raise ValueError('Invalid option type/strike')
+                        close = number(r.get('CLSPRIC',r.get('CLOSE')))
+                        settle = number(r.get('STTLMPRIC',r.get('SETTLE_PR')))
+                        volume = number(r.get('TTLTRADGVOL',r.get('CONTRACTS')))
+                        oi = number(r.get('OPNINTRST',r.get('OPEN_INT')))
+                        change = number(r.get('CHNGINOPNINTRST',r.get('CHG_IN_OI')))
+                        if close is None or volume is None or oi is None or min(close,volume,oi) < 0: raise ValueError('Missing/invalid derivative values')
+                        row_batch.append((symbol,d,kind,expiry,strike,side,close,settle,volume,oi,change))
+                        lot=number(r.get('NEWBRDLOTQTY'))
+                        if kind=='FUT' and lot and lot>0: lot_batch.append((symbol,d,expiry,lot))
+                    if not symbol: raise ValueError('Missing symbol')
+                    if d > ist_today().isoformat(): raise ValueError('Future trade date')
+                    days.add(d)
+                    records += 1
+                    if len(row_batch) >= 2000:
+                        c.executemany(insert_sql,row_batch); row_batch.clear()
+                    if len(lot_batch) >= 2000:
+                        c.executemany('INSERT OR REPLACE INTO contract_lots VALUES(?,?,?,?)',lot_batch); lot_batch.clear()
+                except (ValueError,KeyError,TypeError) as e:
+                    raise ValueError(f'Line {line}: {e}. File was not imported.') from e
+            if not records: raise ValueError('No eligible EQ / stock-derivative records found.')
+            if len(days) != 1: raise ValueError('A daily file must contain exactly one trading date.')
+            d = next(iter(days))
+            if expected and d != expected: raise ValueError(f'File date {d} differs from requested date {expected}')
+            if row_batch: c.executemany(insert_sql,row_batch)
+            if lot_batch: c.executemany('INSERT OR REPLACE INTO contract_lots VALUES(?,?,?,?)',lot_batch)
+            if receipt or replace_existing:
+                stored=c.execute(f'SELECT COUNT(*) FROM {table} WHERE day=?',(d,)).fetchone()[0]
+                if stored != records: raise ValueError(f'Report has {records:,} rows but {stored:,} unique database rows; report was not marked complete.')
+            c.execute('INSERT OR REPLACE INTO files VALUES(?,?,?,?,?)', (d,segment,Path(filename).name,records,dt.datetime.now().isoformat()))
+            if receipt:
+                c.execute('INSERT OR REPLACE INTO nse_downloads VALUES(?,?,?,?,?,?,?,?)',(d,segment,Path(filename).name,receipt['sha256'],receipt['bytes'],records,receipt['transport'],dt.datetime.now().isoformat()))
             touch_data(c)
-        return 'equity master',ist_today().isoformat(),len(records)
-    is_cash = 'DELIV_QTY' in fields and 'SYMBOL' in fields
-    is_fo = ('FININSTRMTP' in fields and 'OPNINTRST' in fields) or ('INSTRUMENT' in fields and 'OPEN_INT' in fields)
-    if not is_cash and not is_fo:
-        raise ValueError('Unsupported file. Use NSE full cash + delivery CSV, or F&O UDiFF ZIP/CSV (legacy F&O CSV is also supported).')
-    segment = 'cash' if is_cash else 'fo'
-    rows, days, lots = [], set(), []
-    parsed_dates={}
-    def report_day(value):
-        if value not in parsed_dates:parsed_dates[value]=day(value)
-        return parsed_dates[value]
-    for line, raw in enumerate(reader, 2):
-        r = {str(k).strip().upper(): (v.strip() if isinstance(v,str) else v) for k,v in raw.items() if k}
-        if not any(r.values()): continue
-        try:
-            if is_cash:
-                if r.get('SERIES') != 'EQ': continue
-                d, symbol = report_day(r['DATE1']), r['SYMBOL']
-                vals = [number(r.get(k)) for k in ('OPEN_PRICE','HIGH_PRICE','LOW_PRICE','CLOSE_PRICE','TTL_TRD_QNTY','TURNOVER_LACS','DELIV_QTY','DELIV_PER')]
-                if any(x is None for x in vals[:6]): raise ValueError('Missing required price/volume')
-                if vals[4]==0 and min(vals[:4])<=0: continue  # untraded securities lack usable OHLC
-                if min(vals[:4]) <= 0 or vals[1] < vals[2] or vals[4] < 0 or vals[5] < 0: raise ValueError('Invalid price/volume')
-                rows.append((symbol,d,*vals))
-            else:
-                kind_raw = r.get('FININSTRMTP', r.get('INSTRUMENT'))
-                if kind_raw in ('STF','SF','FUTSTK'): kind = 'FUT'
-                elif kind_raw in ('STO','SO','OPTSTK'): kind = 'OPT'
-                else: continue  # index derivatives are intentionally excluded
-                d = report_day(r.get('TRADDT', r.get('TIMESTAMP')))
-                symbol = r.get('TCKRSYMB', r.get('SYMBOL'))
-                expiry = report_day(r.get('XPRYDT', r.get('EXPIRY_DT')))
-                side = r.get('OPTNTP', r.get('OPTION_TYP','')) if kind == 'OPT' else ''
-                strike = number(r.get('STRKPRIC',r.get('STRIKE_PR')),0) if kind == 'OPT' else 0
-                if kind == 'OPT' and (side not in ('CE','PE') or strike <= 0): raise ValueError('Invalid option type/strike')
-                close = number(r.get('CLSPRIC',r.get('CLOSE')))
-                settle = number(r.get('STTLMPRIC',r.get('SETTLE_PR')))
-                volume = number(r.get('TTLTRADGVOL',r.get('CONTRACTS')))
-                oi = number(r.get('OPNINTRST',r.get('OPEN_INT')))
-                change = number(r.get('CHNGINOPNINTRST',r.get('CHG_IN_OI')))
-                if close is None or volume is None or oi is None or min(close,volume,oi) < 0: raise ValueError('Missing/invalid derivative values')
-                rows.append((symbol,d,kind,expiry,strike,side,close,settle,volume,oi,change))
-                lot=number(r.get('NEWBRDLOTQTY'))
-                if kind=='FUT' and lot and lot>0:lots.append((symbol,d,expiry,lot))
-            if not symbol: raise ValueError('Missing symbol')
-            if d > ist_today().isoformat(): raise ValueError('Future trade date')
-            days.add(d)
-        except (ValueError,KeyError,TypeError) as e:
-            raise ValueError(f'Line {line}: {e}. File was not imported.') from e
-    if not rows: raise ValueError('No eligible EQ / stock-derivative records found.')
-    if len(days) != 1: raise ValueError('A daily file must contain exactly one trading date.')
-    d = next(iter(days))
-    if expected and d != expected: raise ValueError(f'File date {d} differs from requested date {expected}')
-    with connect() as c:
-        if replace_existing:
-            if is_cash:
-                c.execute('DELETE FROM cash WHERE day=?',(d,))
-            else:
-                c.execute('DELETE FROM derivatives WHERE day=?',(d,))
-                c.execute('DELETE FROM contract_lots WHERE day=?',(d,))
-        if is_cash:
-            c.executemany('INSERT OR REPLACE INTO cash VALUES(?,?,?,?,?,?,?,?,?,?)', rows)
-        else: c.executemany('INSERT OR REPLACE INTO derivatives VALUES(?,?,?,?,?,?,?,?,?,?,?)', rows)
-        if receipt or replace_existing:
-            table='cash' if is_cash else 'derivatives'
-            stored=c.execute(f'SELECT COUNT(*) FROM {table} WHERE day=?',(d,)).fetchone()[0]
-            if stored != len(rows): raise ValueError(f'Report has {len(rows):,} rows but {stored:,} unique database rows; report was not marked complete.')
-        if lots:c.executemany('INSERT OR REPLACE INTO contract_lots VALUES(?,?,?,?)',lots)
-        c.execute('INSERT OR REPLACE INTO files VALUES(?,?,?,?,?)', (d,segment,Path(filename).name,len(rows),dt.datetime.now().isoformat()))
-        if receipt:
-            c.execute('INSERT OR REPLACE INTO nse_downloads VALUES(?,?,?,?,?,?,?,?)',(d,segment,Path(filename).name,receipt['sha256'],receipt['bytes'],len(rows),receipt['transport'],dt.datetime.now().isoformat()))
-        touch_data(c)
-    return segment,d,len(rows)
+        return segment,d,records
+    finally:
+        text_stream.close()
+        if archive is not None: archive.close()
 
 class IncompleteNseReport(Exception):
     pass
