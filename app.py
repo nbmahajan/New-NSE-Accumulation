@@ -782,6 +782,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(200,{'symbols':symbols,'as_of':latest})
         if self.path=='/api/cloud/file':return self.send_file(DATA/'cloud-market.zip','NSE Cloud Market.zip')
         if self.path=='/api/portfolio':return self.send(200,cloud_runtime.portfolio(__import__(__name__)))
+        if self.path=='/api/reports':
+            with connect() as c:
+                files=[dict(r) for r in c.execute("SELECT day,segment,filename,rows,imported FROM files WHERE segment IN ('cash','fo') ORDER BY day DESC,segment")]
+            return self.send(200,dict(files=files,count=len(files),latest=files[0]['day'] if files else None))
         from urllib.parse import parse_qs,urlsplit
         if urlsplit(self.path).path=='/api/state':
             try:
