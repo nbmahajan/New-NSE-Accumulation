@@ -387,5 +387,5 @@
   window.visualViewport?.addEventListener('scroll',scheduleFloatingHeader);
   function resetView(id){const entry=entries.get(id);if(!entry)return;entry.settings.sort=null;entry.settings.filters={};refresh(entry);}
   function setClearAllHandler(handler){clearAllHandler=typeof handler==='function'?handler:null;}
-  root.TableTools={register,enhance,enhanceAll,resetAll,resetView,setClearAllHandler,query(id,rows,getValue){const e=entries.get(id);return e?selectRows(rows,e.columns,e.settings,getValue):rows;}};
+  root.TableTools={register,enhance,enhanceAll,resetAll,resetView,setClearAllHandler,showFirstPage(id){const entry=entries.get(id);if(!entry)return;entry.page=0;if(entry.table&&entry.table.isConnected)applyDOM(entry);},query(id,rows,getValue){const e=entries.get(id);return e?selectRows(rows,e.columns,e.settings,getValue):rows;}};
 })(typeof window!=='undefined'?window:globalThis);
