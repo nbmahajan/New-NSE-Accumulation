@@ -11,6 +11,7 @@ DATA = Path(os.environ.get('NSE_DATA_DIR',str(ROOT/'data')))
 DB = DATA / 'research.db'
 TOKEN = secrets.token_urlsafe(32)
 LOCK = threading.Lock()
+STATE_LOCK = threading.Lock()
 JOB = {'running': False, 'message': 'Ready', 'log': [], 'error': None}
 PORT = int(os.environ.get('PORT','10000') if HOSTED else '8766')
 ACCESS = cloud_access.Access(HOSTED)
@@ -433,7 +434,11 @@ def run_job(action):
     if not LOCK.acquire(False): raise ValueError('Another task is running. Please wait for it to finish.')
     JOB.update(running=True, error=None, log=[], message='Starting…')
     def work():
-        try: action()
+        try:
+            # State responses calculate a full market view. Keep them from
+            # overlapping downloads, Drive restores, or analysis on Render's
+            # small hosted instance.
+            with STATE_LOCK: action()
         except Exception as e:
             JOB['error'] = str(e)
             log('Stopped: ' + str(e))
@@ -761,7 +766,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if not self.local(): return self.send(403,{'error':'Local access only'})
         if self.path=='/health':return self.send(200,{'ok':True})
-        if self.path=='/api/config':return self.send(200,{'hosted':HOSTED})
+        if self.path=='/api/config':return self.send(200,{'hosted':HOSTED,'drive_configured':bool(os.environ.get('NSE_DRIVE_FILE_ID'))})
         if self.path.startswith('/api/') and not self.authorized():return self.send(401,{'error':'Sign in to your research dashboard.'})
         if self.path in ('/api/nse-session','/api/nse-session?refresh=1'):
             return self.send(200,nse_market_session(force=self.path.endswith('?refresh=1')))
@@ -788,7 +793,13 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(200,dict(files=files,count=len(files),latest=files[0]['day'] if files else None))
         from urllib.parse import parse_qs,urlsplit
         if urlsplit(self.path).path=='/api/state':
+            if JOB['running']:
+                return self.send(200,{'loading':True,'job':dict(JOB),'instance':TOKEN,'token':TOKEN})
+            if not STATE_LOCK.acquire(False):
+                return self.send(200,{'loading':True,'job':dict(JOB),'instance':TOKEN,'token':TOKEN})
             try:
+                if JOB['running']:
+                    return self.send(200,{'loading':True,'job':dict(JOB),'instance':TOKEN,'token':TOKEN})
                 requested=parse_qs(urlsplit(self.path).query).get('as_of',[None])[0]
                 payload=summary(day(requested) if requested else None)
                 # A state request can read the empty database just before the
@@ -799,6 +810,10 @@ class Handler(BaseHTTPRequestHandler):
                     payload=summary(day(requested) if requested else None)
                 return self.send(200,payload)
             except ValueError as e:return self.send(400,{'error':str(e)})
+            except Exception as e:
+                traceback.print_exc()
+                return self.send(500,{'error':'Could not load dashboard state: '+str(e)})
+            finally:STATE_LOCK.release()
         if urlsplit(self.path).path=='/api/symbol-history':
             try:
                 symbol=parse_qs(urlsplit(self.path).query).get('symbol',[''])[0]
