@@ -792,6 +792,21 @@ class Handler(BaseHTTPRequestHandler):
                 files=[dict(r) for r in c.execute("SELECT day,segment,filename,rows,imported FROM files WHERE segment IN ('cash','fo') ORDER BY day DESC,segment")]
             return self.send(200,dict(files=files,count=len(files),latest=files[0]['day'] if files else None))
         from urllib.parse import parse_qs,urlsplit
+        if urlsplit(self.path).path=='/api/filter-history':
+            try:
+                params=parse_qs(urlsplit(self.path).query)
+                requested=day(params.get('as_of',[''])[0])
+                sessions=int(params.get('sessions',['1'])[0])
+                if JOB['running'] or not STATE_LOCK.acquire(False):
+                    return self.send(200,{'loading':True,'job':dict(JOB)})
+                try:
+                    payload=market_service.filter_history(__import__(__name__),requested,sessions)
+                    return self.send(200,payload)
+                finally:STATE_LOCK.release()
+            except ValueError as e:return self.send(400,{'error':str(e)})
+            except Exception as e:
+                traceback.print_exc()
+                return self.send(500,{'error':'Could not load filter lookback data: '+str(e)})
         if urlsplit(self.path).path=='/api/state':
             if JOB['running']:
                 return self.send(200,{'loading':True,'job':dict(JOB),'instance':TOKEN,'token':TOKEN})

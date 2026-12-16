@@ -1,6 +1,7 @@
 """Build all-stock cash and derivatives views from stored NSE reports."""
 from collections import defaultdict
 from statistics import mean, median
+import math
 
 
 def _delivered_value(row):
@@ -152,6 +153,66 @@ def build_results(app, asof):
                 (symbol, derivative_window_days[0], asof))}
             results.append(_build_row(symbol, equities.get(symbol, ''), asof, history, derivative_rows, days_for_change, lots))
     return results, cash_days, int(revision_row[0]) if revision_row else 0
+
+
+def filter_history(app, asof, sessions):
+    try:
+        sessions = int(sessions)
+    except (TypeError, ValueError):
+        raise ValueError('Lookback sessions must be a positive whole number.')
+    if sessions < 1:
+        raise ValueError('Lookback sessions must be a positive whole number.')
+    with app.connect() as c:
+        cash_days = [row[0] for row in c.execute(
+            'SELECT DISTINCT day FROM cash WHERE day<=? ORDER BY day', (asof,))]
+    if asof not in cash_days:
+        raise ValueError('Choose a stored cash-market date available in this dashboard copy.')
+    end_index = cash_days.index(asof)
+    start_index = max(0, end_index - sessions + 1)
+    first_needed = max(0, start_index - 1)
+    snapshots = {}
+    revision = 0
+    for market_day in cash_days[first_needed:end_index + 1]:
+        results, _, revision = build_results(app, market_day)
+        snapshots[market_day] = {row['symbol']: row for row in results}
+    days = []
+    for day_index in range(start_index, end_index + 1):
+        market_day = cash_days[day_index]
+        prior = snapshots.get(cash_days[day_index - 1], {}) if day_index else {}
+        current = snapshots.get(market_day, {})
+        rows = []
+        for symbol, row in current.items():
+            previous = prior.get(symbol, {})
+            options = row.get('options')
+            previous_options = previous.get('options')
+            pcr_1d = None
+            if options and previous_options and options.get('expiry') and options.get('expiry') == previous_options.get('expiry'):
+                before_raw = previous_options.get('put_call_oi')
+                now_raw = options.get('put_call_oi')
+                before = 0.0 if before_raw is None else float(before_raw)
+                now = 0.0 if now_raw is None else float(now_raw)
+                if math.isfinite(before) and before > 0 and math.isfinite(now):
+                    pcr_1d = (now / before - 1) * 100
+            futures = row.get('futures')
+            previous_futures = previous.get('futures')
+            futures_1d = None
+            if futures and previous_futures and futures.get('expiry') and futures.get('expiry') == previous_futures.get('expiry'):
+                before_raw = previous_futures.get('oi')
+                now_raw = futures.get('oi')
+                before = 0.0 if before_raw is None else float(before_raw)
+                now = 0.0 if now_raw is None else float(now_raw)
+                if math.isfinite(before) and before > 0 and math.isfinite(now):
+                    futures_1d = (now / before - 1) * 100
+            rows.append(dict(
+                symbol=symbol,
+                pcr1d=pcr_1d,
+                futures1d=futures_1d,
+                futures5d=futures.get('oi_change') if futures else None,
+                delivery_ratio=row.get('delivery_ratio'),
+                coverage=row.get('coverage') or 'Unavailable',
+            ))
+        days.append(dict(day=market_day, rows=rows))
+    return dict(as_of=asof, sessions=len(days), data_revision=revision, days=days)
 
 
 def symbol_history(app, symbol):
