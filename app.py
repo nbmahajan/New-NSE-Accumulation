@@ -430,9 +430,12 @@ def log(message):
     JOB['message'] = message
     JOB['log'] = (JOB['log'] + [message])[-160:]
 
+def report_job_progress(progress):
+    JOB['progress'] = progress
+
 def run_job(action):
     if not LOCK.acquire(False): raise ValueError('Another task is running. Please wait for it to finish.')
-    JOB.update(running=True, error=None, log=[], message='Starting…')
+    JOB.update(running=True, error=None, log=[], message='Starting…', progress=None)
     def work():
         try:
             # State responses calculate a full market view. Keep them from

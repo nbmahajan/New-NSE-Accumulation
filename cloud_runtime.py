@@ -1,5 +1,5 @@
 """Market snapshots for Drive and private holdings backups."""
-import datetime as dt, hashlib, json, os, re, shutil, sqlite3, tempfile, urllib.request, zipfile
+import datetime as dt, hashlib, json, os, re, shutil, sqlite3, tempfile, threading, time, urllib.request, zipfile
 from contextlib import closing
 from pathlib import Path
 
@@ -45,11 +45,69 @@ def restore_portfolio(app,data):
         c.executemany('INSERT INTO watch VALUES(?,?,?)',watch)
 
 
-def digest(path):
+def digest(path, progress=None):
     h=hashlib.sha256()
     with Path(path).open('rb') as f:
-        for block in iter(lambda:f.read(1024*1024),b''):h.update(block)
+        for block in iter(lambda:f.read(1024*1024),b''):
+            h.update(block)
+            if progress:progress.advance(len(block))
     return h.hexdigest()
+
+
+class SnapshotProgress:
+    """Report the current stage and measured work while a snapshot is prepared."""
+    def __init__(self,app):
+        self.app=app
+        self.started=self.stage_started=time.monotonic()
+        self.name='Starting market file preparation'
+        self.completed=0
+        self.total=None
+        self.unit=''
+        self.finished=False
+        self.lock=threading.Lock()
+        self.stop=threading.Event()
+        self.thread=None
+        self.last_publish=0
+
+    def __enter__(self):
+        self.stage(self.name)
+        self.thread=threading.Thread(target=self._heartbeat,daemon=True)
+        self.thread.start()
+        return self
+
+    def __exit__(self,kind,value,traceback):
+        self.stop.set()
+        if self.thread:self.thread.join()
+        with self.lock:
+            self.finished=True
+            self._publish()
+
+    def _publish(self):
+        now=time.monotonic()
+        self.app.report_job_progress(dict(kind='market-export',stage=self.name,
+            completed=self.completed,total=self.total,unit=self.unit,finished=self.finished,
+            elapsed_seconds=round(now-self.started,1),stage_seconds=round(now-self.stage_started,1)))
+        self.last_publish=now
+
+    def _heartbeat(self):
+        while not self.stop.wait(2):
+            with self.lock:self._publish()
+
+    def stage(self,name,total=None,unit=''):
+        with self.lock:
+            self.name=name
+            self.stage_started=time.monotonic()
+            self.completed=0
+            self.total=total
+            self.unit=unit
+            self._publish()
+        self.app.log(name)
+
+    def advance(self,amount=1):
+        with self.lock:
+            self.completed+=amount
+            if time.monotonic()-self.last_publish>=0.5 or self.completed==self.total:
+                self._publish()
 
 
 def _sanitize_database(path):
@@ -77,6 +135,11 @@ def _sanitize_database(path):
 
 def make_snapshot(app,destination=None):
     """Create a compact market-only ZIP for Drive without changing the local master."""
+    with SnapshotProgress(app) as progress:
+        return _make_snapshot(app,destination,progress)
+
+
+def _make_snapshot(app,destination,progress):
     destination=Path(destination or app.DATA/'cloud-market.zip')
     destination.parent.mkdir(parents=True,exist_ok=True)
     with tempfile.TemporaryDirectory(dir=destination.parent) as work:
@@ -97,6 +160,7 @@ def make_snapshot(app,destination=None):
             for name in ('cash','derivatives','settings','equities','files','nse_downloads','contract_lots'):
                 schema=target.execute('SELECT sql FROM full.sqlite_master WHERE type=? AND name=?',('table',name)).fetchone()[0]
                 target.execute(schema)
+            progress.stage('Reading stored market dates')
             dates=[r[0] for r in target.execute('SELECT DISTINCT day FROM full.cash ORDER BY day')]
             if not dates:raise ValueError('Load market data before preparing a cloud file.')
             cutoff=dates[max(0,len(dates)-120)]
@@ -105,9 +169,16 @@ def make_snapshot(app,destination=None):
             # Use the (symbol, day) primary-key index to fetch each symbol's newest
             # 120 sessions. A global ROW_NUMBER sort of the full cash table can
             # exhaust the memory available to a free hosted instance.
-            for (symbol,) in target.execute('SELECT DISTINCT symbol FROM full.cash ORDER BY symbol'):
+            symbols=[r[0] for r in target.execute('SELECT DISTINCT symbol FROM full.cash ORDER BY symbol')]
+            progress.stage('Copying cash history',len(symbols),'symbols')
+            for symbol in symbols:
                 target.execute('INSERT INTO cash SELECT symbol,day,open,high,low,close,volume,turnover,delivery,delivery_pct FROM full.cash WHERE symbol=? ORDER BY day DESC LIMIT 120',(symbol,))
-            target.execute('INSERT INTO derivatives SELECT * FROM full.derivatives WHERE day>=?',(derivative_cutoff,))
+                progress.advance()
+            progress.stage('Copying futures and options',len(fo),'sessions')
+            for market_day in fo:
+                target.execute('INSERT INTO derivatives SELECT * FROM full.derivatives WHERE day=?',(market_day,))
+                progress.advance()
+            progress.stage('Copying contract sizes and reference records')
             target.execute('INSERT INTO contract_lots SELECT * FROM full.contract_lots WHERE day>=?',(derivative_cutoff,))
             target.execute('INSERT INTO equities SELECT * FROM full.equities')
             target.execute("INSERT INTO files SELECT * FROM full.files WHERE segment IN ('cash','fo') AND day>=?",(cutoff,))
@@ -118,19 +189,32 @@ def make_snapshot(app,destination=None):
                 data_revision=int(setting(target,'data_revision','0')),retained_cash_rows_per_symbol=120,
                 retained_derivative_sessions=len(fo),source_cash_rows=original,private_holdings_included=False,full_history=False)
             target.commit()
-            for sql,table in target.execute("SELECT sql,tbl_name FROM full.sqlite_master WHERE type='index' AND sql IS NOT NULL").fetchall():
-                if table in required:
-                    target.execute(sql)
+            indexes=[sql for sql,table in target.execute("SELECT sql,tbl_name FROM full.sqlite_master WHERE type='index' AND sql IS NOT NULL").fetchall() if table in required]
+            progress.stage('Building database indexes',len(indexes),'indexes')
+            for sql in indexes:
+                target.execute(sql)
+                progress.advance()
             target.commit()
+            progress.stage('Checking the prepared database')
             if target.execute('PRAGMA quick_check').fetchone()[0]!='ok':raise ValueError('Export database failed its check.')
         finally:target.close()
-        info['database_sha256']=digest(db);info['database_bytes']=db.stat().st_size
+        info['database_bytes']=db.stat().st_size
+        progress.stage('Calculating database checksum',info['database_bytes'],'bytes')
+        info['database_sha256']=digest(db,progress)
         partial=destination.with_suffix('.zip.part')
         try:
+            progress.stage('Compressing market file',info['database_bytes'],'bytes')
             with zipfile.ZipFile(partial,'w',compression=zipfile.ZIP_DEFLATED,compresslevel=6) as z:
-                z.write(db,'research.db');z.writestr('manifest.json',json.dumps(info,indent=2))
+                with db.open('rb') as source,z.open('research.db','w',force_zip64=info['database_bytes']>=zipfile.ZIP64_LIMIT) as output:
+                    for block in iter(lambda:source.read(1024*1024),b''):
+                        output.write(block)
+                        progress.advance(len(block))
+                z.writestr('manifest.json',json.dumps(info,indent=2))
+            progress.stage('Saving the completed market file')
             os.replace(partial,destination)
         finally:partial.unlink(missing_ok=True)
+    progress.stage('Market file ready for Drive',1,'file')
+    progress.advance()
     app.log(f'Market file ready for Drive · {destination.stat().st_size/1048576:.1f} MB. Holdings are excluded.')
     return info
 

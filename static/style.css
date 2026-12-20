@@ -98,3 +98,5 @@
 .stock-history-chart-tooltip .chart-tooltip-row{display:flex;align-items:center;gap:9px;margin:4px 0;white-space:normal}.stock-history-chart-tooltip .chart-tooltip-row .stock-chart-swatch{flex:0 0 25px}.stock-history-chart-tooltip .chart-tooltip-row strong{font-weight:700}.stock-chart-selected-date-bg{fill:#e7eee4;stroke:#9eb8a6;stroke-width:1}.stock-chart-selected-date{fill:var(--ink);font:600 10px 'Segoe UI',Arial,sans-serif;text-anchor:middle}
 .download-recheck{display:flex;align-items:center;gap:8px;margin:8px 0 14px;color:var(--muted);font-size:11px}.download-recheck input{display:inline-block;width:16px;height:16px;margin:0;padding:0;vertical-align:middle}
 .signed-change{font-weight:700}.signed-change.positive{color:#2F853F}.signed-change.negative{color:#D32F2F}
+.task-progress-detail{display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-top:9px;font-size:11px;color:var(--muted)}
+.task-progress-count{margin-top:5px;font-size:11px;color:var(--muted)}
