@@ -111,6 +111,38 @@ class SnapshotProgress:
                 self._publish()
 
 
+class DriveProgress:
+    """Publish download byte counts without updating the page for every chunk."""
+    def __init__(self, app):
+        self.app=app
+        self.started=self.stage_started=time.monotonic()
+        self.last_publish=0
+        self.name=''
+
+    def stage(self, name):
+        self.name=name
+        self.stage_started=time.monotonic()
+        self.last_publish=0
+        self._publish(0,None,None,None)
+
+    def _publish(self, completed, total, speed, remaining):
+        now=time.monotonic()
+        self.app.report_job_progress(dict(kind='market-drive',stage=self.name,
+            completed=completed,total=total,unit='bytes',bytes_per_second=speed,
+            remaining_seconds=remaining,elapsed_seconds=round(now-self.started,1),
+            stage_seconds=round(now-self.stage_started,1)))
+        self.last_publish=now
+
+    def download(self, completed, total):
+        now=time.monotonic()
+        if completed>350_000_000:raise ValueError('Drive download exceeded 350 MB.')
+        if now-self.last_publish<0.75 and not (total and completed>=total):return
+        elapsed=now-self.stage_started
+        speed=completed/elapsed if elapsed>0 and completed else None
+        remaining=max(0,total-completed)/speed if total and speed else None
+        self._publish(completed,total,speed,remaining)
+
+
 def _sanitize_database(path):
     with closing(sqlite3.connect(path,timeout=60)) as c:
         names={r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
@@ -228,7 +260,8 @@ def _make_snapshot(app,destination,progress):
     return info
 
 
-def install_snapshot(app,archive,preserve_private=True):
+def install_snapshot(app,archive,preserve_private=True,progress=None):
+    if progress:progress.stage('Unpacking downloaded market file')
     with tempfile.TemporaryDirectory(dir=app.DATA) as work:
         candidate=Path(work)/'research.db'
         with zipfile.ZipFile(archive) as z:
@@ -237,7 +270,9 @@ def install_snapshot(app,archive,preserve_private=True):
             info=json.loads(z.read('manifest.json'))
             if info.get('format') not in (FORMAT,LEGACY_FORMAT) or info.get('private_holdings_included') is not False:raise ValueError('Unsupported cloud snapshot format.')
             with z.open('research.db') as source,candidate.open('wb') as dest:shutil.copyfileobj(source,dest,1024*1024)
+        if progress:progress.stage('Checking market file')
         if digest(candidate)!=info.get('database_sha256'):raise ValueError('Cloud file checksum mismatch; current data was preserved.')
+        if progress:progress.stage('Loading market database')
         old=portfolio(app) if preserve_private and app.DB.exists() else None
         _sanitize_database(candidate)
         with closing(sqlite3.connect(candidate)) as c:
@@ -301,8 +336,10 @@ def refresh_drive(app,discard=False):
     if not re.fullmatch('[A-Za-z0-9_-]{10,200}',file_id):raise ValueError('Set NSE_DRIVE_FILE_ID to the market ZIP file ID in Render settings.')
     import gdown
     app.log('Downloading the saved market file from Google Drive…')
+    progress=DriveProgress(app)
+    progress.stage('Downloading saved market file from Google Drive')
     with tempfile.TemporaryDirectory(dir=app.DATA) as work:
         path=Path(work)/'download.zip'
-        result=gdown.download(id=file_id,output=str(path),quiet=True,use_cookies=False)
+        result=gdown.download(id=file_id,output=str(path),quiet=True,use_cookies=False,progress=progress.download)
         if not result or not path.exists() or path.stat().st_size>350_000_000:raise ValueError('Drive download failed or exceeded 350 MB. Check file sharing and retry.')
-        return install_snapshot(app,path)
+        return install_snapshot(app,path,progress=progress)
