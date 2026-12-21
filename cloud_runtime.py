@@ -6,6 +6,7 @@ import prepared_metrics as prepared
 
 PRIVATE=('watch','purchases')
 FORMAT='nse-derivatives-market-v2'
+EXPORT_PROFILE='compact-45-v1'
 LEGACY_FORMAT='nse-flow-market-v1'
 PORTFOLIO_FORMAT='nse-derivatives-portfolio-v1'
 LEGACY_PORTFOLIO_FORMAT='nse-flow-portfolio-v1'
@@ -197,35 +198,35 @@ def _make_snapshot(app,destination,progress):
             progress.stage('Reading stored market dates')
             dates=[r[0] for r in target.execute('SELECT DISTINCT day FROM full.cash ORDER BY day')]
             if not dates:raise ValueError('Load market data before preparing a cloud file.')
-            cutoff=dates[max(0,len(dates)-120)]
-            fo=[r[0] for r in target.execute('SELECT DISTINCT day FROM full.derivatives ORDER BY day DESC LIMIT 120')]
-            derivative_cutoff=min(fo) if fo else dates[-1]
-            # Use the (symbol, day) primary-key index to fetch each symbol's newest
-            # 120 sessions. A global ROW_NUMBER sort of the full cash table can
-            # exhaust the memory available to a free hosted instance.
-            symbols=[r[0] for r in target.execute('SELECT DISTINCT symbol FROM full.cash ORDER BY symbol')]
-            progress.stage('Copying cash history',len(symbols),'symbols')
-            for symbol in symbols:
-                target.execute('INSERT INTO cash SELECT symbol,day,open,high,low,close,volume,turnover,delivery,delivery_pct FROM full.cash WHERE symbol=? ORDER BY day DESC LIMIT 120',(symbol,))
+            display_cutoff=dates[max(0,len(dates)-prepared.HOSTED_SESSIONS)]
+            cash_dates=dates[-(prepared.HOSTED_SESSIONS+64):]
+            cash_cutoff=cash_dates[0]
+            derivative_cutoff=dates[max(0,len(dates)-prepared.HOSTED_SESSIONS-5)]
+            fo=[r[0] for r in target.execute('SELECT DISTINCT day FROM full.derivatives WHERE day>=? AND day<=? ORDER BY day DESC',(derivative_cutoff,dates[-1]))]
+            # Retain calculation-only history before the 45 displayed sessions.
+            progress.stage('Copying cash history',len(cash_dates),'sessions')
+            for market_day in cash_dates:
+                target.execute('INSERT INTO cash SELECT * FROM full.cash WHERE day=?',(market_day,))
                 progress.advance()
             progress.stage('Copying futures and options',len(fo),'sessions')
             for market_day in fo:
                 target.execute('INSERT INTO derivatives SELECT * FROM full.derivatives WHERE day=?',(market_day,))
                 progress.advance()
             progress.stage('Copying contract sizes and reference records')
-            target.execute('INSERT INTO contract_lots SELECT * FROM full.contract_lots WHERE day>=?',(derivative_cutoff,))
+            target.execute('INSERT INTO contract_lots SELECT * FROM full.contract_lots WHERE day>=? AND day<=?',(derivative_cutoff,dates[-1]))
             target.execute('INSERT INTO equities SELECT * FROM full.equities')
-            target.execute("INSERT INTO files SELECT * FROM full.files WHERE segment IN ('cash','fo') AND day>=?",(cutoff,))
-            target.execute("INSERT INTO nse_downloads SELECT * FROM full.nse_downloads WHERE segment IN ('cash','fo') AND day>=?",(derivative_cutoff,))
+            for table in ('files','nse_downloads'):
+                target.execute('INSERT INTO '+table+" SELECT * FROM full."+table+" WHERE (segment='cash' AND day>=? OR segment='fo' AND day>=?) AND day<=?",(cash_cutoff,derivative_cutoff,dates[-1]))
             target.execute("INSERT INTO settings SELECT key,value FROM full.settings WHERE key IN ('data_revision','equity_master_date','purchases_migrated','simplified_derivatives_dashboard_v2')")
             target.execute("INSERT INTO settings SELECT key,value FROM full.settings WHERE key IN ('prepared_metrics_version','prepared_metrics_revision')")
+            target.execute('INSERT OR REPLACE INTO settings VALUES(?,?)',('dashboard_display_sessions',str(prepared.HOSTED_SESSIONS)))
             progress.stage('Copying prepared dashboard metrics')
-            target.execute('INSERT INTO prepared_metrics SELECT * FROM full.prepared_metrics WHERE day>=?',(cutoff,))
-            target.execute('INSERT INTO prepared_days SELECT * FROM full.prepared_days WHERE day>=?',(cutoff,))
+            target.execute('INSERT INTO prepared_metrics SELECT * FROM full.prepared_metrics WHERE day>=?',(display_cutoff,))
+            target.execute('INSERT INTO prepared_days SELECT * FROM full.prepared_days WHERE day>=?',(display_cutoff,))
             original=target.execute('SELECT COUNT(*) FROM full.cash').fetchone()[0]
             info=dict(format=FORMAT,created=dt.datetime.now(dt.timezone.utc).isoformat(),through=dates[-1],
-                data_revision=int(setting(target,'data_revision','0')),prepared_metrics_version=prepared.VERSION,
-                retained_cash_rows_per_symbol=120,
+                data_revision=int(setting(target,'data_revision','0')),prepared_metrics_version=prepared.VERSION,export_profile=EXPORT_PROFILE,
+                displayed_sessions=min(prepared.HOSTED_SESSIONS,len(dates)),retained_cash_sessions=len(cash_dates),
                 retained_derivative_sessions=len(fo),source_cash_rows=original,private_holdings_included=False,full_history=False)
             target.commit()
             indexes=[sql for sql,table in target.execute("SELECT sql,tbl_name FROM full.sqlite_master WHERE type='index' AND sql IS NOT NULL").fetchall() if table in required]
@@ -323,7 +324,8 @@ def status(app):
         try:
             with zipfile.ZipFile(file) as z:
                 exported=json.loads(z.read('manifest.json'))
-                ready=exported.get('format')==FORMAT and exported.get('data_revision')==revision and exported.get('prepared_metrics_version')==prepared.VERSION
+                ready=(exported.get('format')==FORMAT and exported.get('data_revision')==revision and
+                    exported.get('prepared_metrics_version')==prepared.VERSION and exported.get('export_profile')==EXPORT_PROFILE)
         except (ValueError,KeyError,zipfile.BadZipFile):pass
     return dict(hosted=app.HOSTED,drive_configured=bool(os.environ.get('NSE_DRIVE_FILE_ID')),
         saved_through=source.get('through') if source else None,unsaved_market_changes=bool(source and revision!=baseline),

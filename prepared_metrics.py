@@ -4,6 +4,13 @@ import math
 
 VERSION = '1'
 SESSIONS = 120
+HOSTED_SESSIONS = 45
+
+
+def display_dates(c, dates):
+    """Hide calculation-only warm-up sessions in a compact market copy."""
+    limit = setting(c, 'dashboard_display_sessions')
+    return dates[-int(limit):] if limit and int(limit) > 0 else dates
 
 
 def ensure_tables(c):
@@ -84,7 +91,7 @@ def prepare(app, progress=None):
         dates = [r[0] for r in c.execute('SELECT DISTINCT day FROM cash ORDER BY day')]
         if not dates:
             raise ValueError('Load market data before preparing metrics.')
-        window = dates[-SESSIONS:]
+        window = display_dates(c, dates)[-SESSIONS:]
         dirty = setting(c, 'prepared_dirty_from')
         if setting(c, 'prepared_metrics_version') != VERSION or not dirty:
             dirty = window[0]

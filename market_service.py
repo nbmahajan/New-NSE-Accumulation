@@ -124,15 +124,18 @@ def _build_row(symbol, company, asof, history, derivative_rows, cash_days, lots)
     return row
 
 
-def build_results(app, asof):
+def build_results(app, asof, calculation_only=False):
     with app.connect() as c:
-        cash_days = [r[0] for r in c.execute('SELECT DISTINCT day FROM cash WHERE day<=? ORDER BY day', (asof,))]
-        if asof not in cash_days:
+        all_days = [r[0] for r in c.execute('SELECT DISTINCT day FROM cash ORDER BY day')]
+        visible = prepared.display_dates(c, all_days)
+        cash_days = [d for d in all_days if d <= asof]
+        if asof not in cash_days or (not calculation_only and asof not in visible):
             raise ValueError('Choose a stored cash-market date available in this dashboard copy.')
+        shown_days = [d for d in visible if d <= asof]
         revision_row = c.execute("SELECT value FROM settings WHERE key='data_revision'").fetchone()
         cached = prepared.results(c, asof)
         if cached is not None:
-            return cached, cash_days, int(revision_row[0]) if revision_row else 0
+            return cached, shown_days, int(revision_row[0]) if revision_row else 0
         idx = cash_days.index(asof)
         cash_window_days = cash_days[max(0, idx - 64):idx + 1]
         derivative_window_days = cash_days[max(0, idx - 5):idx + 1]
@@ -156,7 +159,7 @@ def build_results(app, asof):
                 'SELECT day,expiry,lot FROM contract_lots WHERE symbol=? AND day>=? AND day<=?',
                 (symbol, derivative_window_days[0], asof))}
             results.append(_build_row(symbol, equities.get(symbol, ''), asof, history, derivative_rows, days_for_change, lots))
-    return results, cash_days, int(revision_row[0]) if revision_row else 0
+    return results, shown_days, int(revision_row[0]) if revision_row else 0
 
 
 def filter_history(app, asof, sessions):
@@ -167,12 +170,13 @@ def filter_history(app, asof, sessions):
     if sessions < 1:
         raise ValueError('Lookback sessions must be a positive whole number.')
     with app.connect() as c:
-        cash_days = [row[0] for row in c.execute(
-            'SELECT DISTINCT day FROM cash WHERE day<=? ORDER BY day', (asof,))]
-    if asof not in cash_days:
+        all_days = [row[0] for row in c.execute('SELECT DISTINCT day FROM cash ORDER BY day')]
+        visible = prepared.display_dates(c, all_days)
+    cash_days = [d for d in all_days if d <= asof]
+    if asof not in visible:
         raise ValueError('Choose a stored cash-market date available in this dashboard copy.')
     end_index = cash_days.index(asof)
-    start_index = max(0, end_index - sessions + 1)
+    start_index = max(cash_days.index(visible[0]), end_index - sessions + 1)
     selected = cash_days[start_index:end_index + 1]
     with app.connect() as c:
         if prepared.ready(c):
@@ -188,7 +192,7 @@ def filter_history(app, asof, sessions):
     snapshots = {}
     revision = 0
     for market_day in cash_days[first_needed:end_index + 1]:
-        results, _, revision = build_results(app, market_day)
+        results, _, revision = build_results(app, market_day, calculation_only=True)
         snapshots[market_day] = {row['symbol']: row for row in results}
     days = []
     for day_index in range(start_index, end_index + 1):
@@ -239,7 +243,10 @@ def symbol_history(app, symbol):
         if not full_history:
             raise ValueError(f'No cash-market history found for {symbol}.')
         all_days = [r[0] for r in c.execute('SELECT DISTINCT day FROM cash ORDER BY day')]
-        history = full_history[-180:]
+        visible = set(prepared.display_dates(c, all_days))
+        history = [r for r in full_history if r['day'] in visible][-180:]
+        if not history:
+            raise ValueError(f'No cash-market history found for {symbol} in the displayed sessions.')
         start_day = history[0]['day']
         cached = prepared.history(c, symbol, [r['day'] for r in history])
         if all(r['day'] in cached for r in history):
