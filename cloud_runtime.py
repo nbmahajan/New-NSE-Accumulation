@@ -2,6 +2,7 @@
 import datetime as dt, hashlib, json, os, re, shutil, sqlite3, tempfile, threading, time, urllib.request, zipfile
 from contextlib import closing
 from pathlib import Path
+import prepared_metrics as prepared
 
 PRIVATE=('watch','purchases')
 FORMAT='nse-derivatives-market-v2'
@@ -136,6 +137,7 @@ def _sanitize_database(path):
 def make_snapshot(app,destination=None):
     """Create a compact market-only ZIP for Drive without changing the local master."""
     with SnapshotProgress(app) as progress:
+        prepared.prepare(app, progress)
         return _make_snapshot(app,destination,progress)
 
 
@@ -155,9 +157,9 @@ def _make_snapshot(app,destination,progress):
             target.execute('PRAGMA full.cache_size=-8192')
             target.execute('PRAGMA full.mmap_size=0')
             names={r[0] for r in target.execute("SELECT name FROM full.sqlite_master WHERE type='table'")}
-            required={'cash','derivatives','settings','equities','files','nse_downloads','contract_lots'}
+            required={'cash','derivatives','settings','equities','files','nse_downloads','contract_lots','prepared_metrics','prepared_days'}
             if not required<=names:raise ValueError('Local database is missing market tables; reopen the dashboard to update it.')
-            for name in ('cash','derivatives','settings','equities','files','nse_downloads','contract_lots'):
+            for name in ('cash','derivatives','settings','equities','files','nse_downloads','contract_lots','prepared_metrics','prepared_days'):
                 schema=target.execute('SELECT sql FROM full.sqlite_master WHERE type=? AND name=?',('table',name)).fetchone()[0]
                 target.execute(schema)
             progress.stage('Reading stored market dates')
@@ -184,9 +186,14 @@ def _make_snapshot(app,destination,progress):
             target.execute("INSERT INTO files SELECT * FROM full.files WHERE segment IN ('cash','fo') AND day>=?",(cutoff,))
             target.execute("INSERT INTO nse_downloads SELECT * FROM full.nse_downloads WHERE segment IN ('cash','fo') AND day>=?",(derivative_cutoff,))
             target.execute("INSERT INTO settings SELECT key,value FROM full.settings WHERE key IN ('data_revision','equity_master_date','purchases_migrated','simplified_derivatives_dashboard_v2')")
+            target.execute("INSERT INTO settings SELECT key,value FROM full.settings WHERE key IN ('prepared_metrics_version','prepared_metrics_revision')")
+            progress.stage('Copying prepared dashboard metrics')
+            target.execute('INSERT INTO prepared_metrics SELECT * FROM full.prepared_metrics WHERE day>=?',(cutoff,))
+            target.execute('INSERT INTO prepared_days SELECT * FROM full.prepared_days WHERE day>=?',(cutoff,))
             original=target.execute('SELECT COUNT(*) FROM full.cash').fetchone()[0]
             info=dict(format=FORMAT,created=dt.datetime.now(dt.timezone.utc).isoformat(),through=dates[-1],
-                data_revision=int(setting(target,'data_revision','0')),retained_cash_rows_per_symbol=120,
+                data_revision=int(setting(target,'data_revision','0')),prepared_metrics_version=prepared.VERSION,
+                retained_cash_rows_per_symbol=120,
                 retained_derivative_sessions=len(fo),source_cash_rows=original,private_holdings_included=False,full_history=False)
             target.commit()
             indexes=[sql for sql,table in target.execute("SELECT sql,tbl_name FROM full.sqlite_master WHERE type='index' AND sql IS NOT NULL").fetchall() if table in required]
@@ -194,6 +201,8 @@ def _make_snapshot(app,destination,progress):
             for sql in indexes:
                 target.execute(sql)
                 progress.advance()
+            progress.stage('Summarizing retained market data')
+            prepared.store_stats(target)
             target.commit()
             progress.stage('Checking the prepared database')
             if target.execute('PRAGMA quick_check').fetchone()[0]!='ok':raise ValueError('Export database failed its check.')
@@ -262,7 +271,7 @@ def merge_snapshot(app,archive):
                 c.execute('INSERT OR REPLACE INTO main.settings VALUES(?,?)',('equity_master_date',incoming_date[0]))
             added=c.total_changes-before
             if added:
-                c.execute("INSERT INTO settings(key,value) VALUES('data_revision','1') ON CONFLICT(key) DO UPDATE SET value=CAST(value AS INTEGER)+1")
+                app.touch_data(c)
         folder=app.DATA/'downloads';folder.mkdir(exist_ok=True)
         shutil.copyfile(archive,folder/('cloud_update_'+digest(archive)[:16]+'.zip'))
     app.log(f'Merged {added:,} market rows through {info.get("through","unknown date")}. Existing records and local holdings preserved. Refresh the dashboard.')
@@ -279,7 +288,7 @@ def status(app):
         try:
             with zipfile.ZipFile(file) as z:
                 exported=json.loads(z.read('manifest.json'))
-                ready=exported.get('format')==FORMAT and exported.get('data_revision')==revision
+                ready=exported.get('format')==FORMAT and exported.get('data_revision')==revision and exported.get('prepared_metrics_version')==prepared.VERSION
         except (ValueError,KeyError,zipfile.BadZipFile):pass
     return dict(hosted=app.HOSTED,drive_configured=bool(os.environ.get('NSE_DRIVE_FILE_ID')),
         saved_through=source.get('through') if source else None,unsaved_market_changes=bool(source and revision!=baseline),

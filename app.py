@@ -1,7 +1,7 @@
 """Local, manual NSE end-of-day research. Python standard library only."""
 from __future__ import annotations
 import csv, datetime as dt, gzip, hashlib, http.client, http.cookiejar, io, json, math, os, re, secrets, sqlite3, threading, tempfile, traceback, urllib.request, urllib.error, webbrowser, zipfile, time, concurrent.futures
-import market_service, cloud_access, cloud_runtime
+import market_service, cloud_access, cloud_runtime, prepared_metrics
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -96,8 +96,9 @@ def init():
                     if archive.is_file(): archive.unlink()
 
 
-def touch_data(c):
+def touch_data(c, changed_day=None):
     c.execute("INSERT INTO settings(key,value) VALUES('data_revision','1') ON CONFLICT(key) DO UPDATE SET value=CAST(value AS INTEGER)+1")
+    prepared_metrics.mark_dirty(c, changed_day)
 
 def save_position(body):
     symbol=str(body.get('symbol','')).strip().upper()
@@ -557,7 +558,7 @@ def parse_file(payload, filename, expected=None, receipt=None, replace_existing=
             c.execute('INSERT OR REPLACE INTO files VALUES(?,?,?,?,?)', (d,segment,Path(filename).name,records,dt.datetime.now().isoformat()))
             if receipt:
                 c.execute('INSERT OR REPLACE INTO nse_downloads VALUES(?,?,?,?,?,?,?,?)',(d,segment,Path(filename).name,receipt['sha256'],receipt['bytes'],records,receipt['transport'],dt.datetime.now().isoformat()))
-            touch_data(c)
+            touch_data(c, d)
         return segment,d,records
     finally:
         text_stream.close()
@@ -689,8 +690,12 @@ def analyse():
 
 def summary(as_of=None):
     with connect() as c:
-        cash=dict(c.execute('SELECT MIN(day) first,MAX(day) latest,COUNT(*) records,COUNT(DISTINCT symbol) symbols,COUNT(DISTINCT day) sessions FROM cash').fetchone())
-        fo=dict(c.execute('SELECT MIN(day) first,MAX(day) latest,COUNT(*) records,COUNT(DISTINCT day) sessions FROM derivatives').fetchone())
+        saved_stats=prepared_metrics.stats(c)
+        if saved_stats:
+            cash,fo=saved_stats['cash'],saved_stats['fo']
+        else:
+            cash=dict(c.execute('SELECT MIN(day) first,MAX(day) latest,COUNT(*) records,COUNT(DISTINCT symbol) symbols,COUNT(DISTINCT day) sessions FROM cash').fetchone())
+            fo=dict(c.execute('SELECT MIN(day) first,MAX(day) latest,COUNT(*) records,COUNT(DISTINCT day) sessions FROM derivatives').fetchone())
         cash_days=[r[0] for r in c.execute('SELECT DISTINCT day FROM cash ORDER BY day')]
         purchases=[dict(r) for r in c.execute('SELECT * FROM purchases ORDER BY symbol,purchased,id')]
         watch_symbols={r[0] for r in c.execute('SELECT symbol FROM watch')}|{r['symbol'] for r in purchases}

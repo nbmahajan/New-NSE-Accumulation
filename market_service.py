@@ -2,6 +2,7 @@
 from collections import defaultdict
 from statistics import mean, median
 import math
+import prepared_metrics as prepared
 
 
 def _delivered_value(row):
@@ -128,6 +129,10 @@ def build_results(app, asof):
         cash_days = [r[0] for r in c.execute('SELECT DISTINCT day FROM cash WHERE day<=? ORDER BY day', (asof,))]
         if asof not in cash_days:
             raise ValueError('Choose a stored cash-market date available in this dashboard copy.')
+        revision_row = c.execute("SELECT value FROM settings WHERE key='data_revision'").fetchone()
+        cached = prepared.results(c, asof)
+        if cached is not None:
+            return cached, cash_days, int(revision_row[0]) if revision_row else 0
         idx = cash_days.index(asof)
         cash_window_days = cash_days[max(0, idx - 64):idx + 1]
         derivative_window_days = cash_days[max(0, idx - 5):idx + 1]
@@ -138,7 +143,6 @@ def build_results(app, asof):
         else:
             symbols = {r['symbol'] for r in c.execute('SELECT DISTINCT symbol FROM cash WHERE day<=?', (asof,))}
         symbols.update(r[0] for r in c.execute('SELECT DISTINCT symbol FROM cash WHERE day>=? AND day<=?', (first_cash_day, asof)))
-        revision_row = c.execute("SELECT value FROM settings WHERE key='data_revision'").fetchone()
         results = []
         days_for_change = derivative_window_days
         for symbol in sorted(symbols):
@@ -169,6 +173,17 @@ def filter_history(app, asof, sessions):
         raise ValueError('Choose a stored cash-market date available in this dashboard copy.')
     end_index = cash_days.index(asof)
     start_index = max(0, end_index - sessions + 1)
+    selected = cash_days[start_index:end_index + 1]
+    with app.connect() as c:
+        if prepared.ready(c):
+            available = {r[0] for r in c.execute('SELECT day FROM prepared_days WHERE day>=? AND day<=?', (selected[0], selected[-1]))}
+            if set(selected) <= available:
+                by_day = {d: [] for d in selected}
+                for r in c.execute('SELECT day,symbol,pcr1d,futures1d,futures5d,delivery_ratio,coverage FROM prepared_metrics WHERE day>=? AND day<=? ORDER BY day,symbol', (selected[0], selected[-1])):
+                    by_day[r['day']].append({k: r[k] for k in ('symbol','pcr1d','futures1d','futures5d','delivery_ratio','coverage')})
+                revision = int(prepared.setting(c, 'data_revision', '0'))
+                return dict(as_of=asof, sessions=len(selected), data_revision=revision,
+                    days=[dict(day=d, rows=by_day[d]) for d in selected])
     first_needed = max(0, start_index - 1)
     snapshots = {}
     revision = 0
@@ -220,25 +235,37 @@ def symbol_history(app, symbol):
     if not symbol:
         raise ValueError('Enter an NSE symbol.')
     with app.connect() as c:
-        history = [dict(r) for r in c.execute('SELECT * FROM cash WHERE symbol=? ORDER BY day', (symbol,))]
-        if not history:
+        full_history = [dict(r) for r in c.execute('SELECT * FROM cash WHERE symbol=? ORDER BY day', (symbol,))]
+        if not full_history:
             raise ValueError(f'No cash-market history found for {symbol}.')
         all_days = [r[0] for r in c.execute('SELECT DISTINCT day FROM cash ORDER BY day')]
-        start_index = max(0, len(history) - 180)
-        history = history[start_index:]
+        history = full_history[-180:]
         start_day = history[0]['day']
-        derivative_rows = [dict(r) for r in c.execute('SELECT * FROM derivatives WHERE symbol=? AND day>=? ORDER BY day,kind,expiry', (symbol, start_day))]
-        lots = {(r['day'], r['expiry']): r['lot'] for r in c.execute('SELECT day,expiry,lot FROM contract_lots WHERE symbol=? AND day>=?', (symbol, start_day))}
-        company_row = c.execute('SELECT name FROM equities WHERE symbol=?', (symbol,)).fetchone()
+        cached = prepared.history(c, symbol, [r['day'] for r in history])
+        if all(r['day'] in cached for r in history):
+            rows = [cached[r['day']] | {'history_reconstructed': True} for r in history]
+            return dict(symbol=symbol, rows=rows, history_reconstructed=True, range_limited=bool(app.HOSTED), first=rows[0]['day'], last=rows[-1]['day'])
+        derivative_start = all_days[max(0, all_days.index(start_day) - 5)]
+        derivative_rows = [dict(r) for r in c.execute('SELECT * FROM derivatives WHERE symbol=? AND day>=? ORDER BY day,kind,expiry', (symbol, derivative_start))]
+        lots = {(r['day'], r['expiry']): r['lot'] for r in c.execute('SELECT day,expiry,lot FROM contract_lots WHERE symbol=? AND day>=?', (symbol, derivative_start))}
+        company_row = c.execute('SELECT name,listed FROM equities WHERE symbol=?', (symbol,)).fetchone()
     derivatives_by_day = defaultdict(list)
     for row in derivative_rows:
         derivatives_by_day[row['day']].append(row)
     rows = []
-    days = [d for d in all_days if start_day <= d <= history[-1]['day']]
-    for i, cash_row in enumerate(history):
+    day_indexes = {d: i for i, d in enumerate(all_days)}
+    for cash_row in history:
         asof = cash_row['day']
-        cash_window = history[max(0, i - 64):i + 1]
-        result = _build_row(symbol, company_row[0] if company_row else '', asof, cash_window, derivative_rows, days[:days.index(asof) + 1], lots)
+        if asof in cached:
+            rows.append(cached[asof] | {'history_reconstructed': True})
+            continue
+        i = day_indexes[asof]
+        lower = all_days[max(0, i - 64)]
+        cash_window = [r for r in full_history if lower <= r['day'] <= asof]
+        reference = all_days[i - 5] if i >= 5 else None
+        relevant = derivatives_by_day[asof] + (derivatives_by_day[reference] if reference else [])
+        company = company_row['name'] if company_row and (not company_row['listed'] or company_row['listed'] <= asof) else ''
+        result = _build_row(symbol, company, asof, cash_window, relevant, all_days[max(0, i - 5):i + 1], lots)
         rows.append(result | {'history_reconstructed': True, 'market_data': {k: cash_row.get(k) for k in ('open', 'high', 'low', 'volume', 'turnover', 'delivery', 'delivery_pct')}})
     return dict(symbol=symbol, rows=rows, history_reconstructed=True, range_limited=bool(app.HOSTED), first=rows[0]['day'] if rows else None, last=rows[-1]['day'] if rows else None)
 
@@ -264,6 +291,7 @@ def analyse(app):
         latest = c.execute('SELECT MAX(day) FROM cash').fetchone()[0]
     if not latest:
         raise ValueError('Download or import cash data first.')
+    prepared.prepare(app)
     results, _, _ = build_results(app, latest)
     app.log(f'Market metrics refreshed · {len(results):,} stocks · {latest}.')
 
