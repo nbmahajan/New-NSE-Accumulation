@@ -104,3 +104,5 @@
 .signed-change{font-weight:700}.signed-change.positive{color:#2F853F}.signed-change.negative{color:#D32F2F}
 .task-progress-detail{display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-top:9px;font-size:11px;color:var(--muted)}
 .task-progress-count{margin-top:5px;font-size:11px;color:var(--muted)}
+
+.stock-chart-line-toggles{display:flex;align-items:center;gap:7px 16px;flex-wrap:wrap;margin:10px 0 4px}.stock-chart-line-toggles label{display:inline-flex;align-items:center;gap:6px;font-size:11px;color:var(--ink);cursor:pointer}.stock-chart-line-toggles input{width:14px;height:14px;margin:0;accent-color:var(--green)}.stock-chart-line-toggles .stock-chart-swatch{flex:0 0 21px}.stock-chart-line-toggles label:has(input:not(:checked)){color:var(--muted);opacity:.72}dialog{overflow-y:auto}
