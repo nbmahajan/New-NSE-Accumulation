@@ -397,7 +397,7 @@ def _nse_equity_quote(symbol):
 
 def nse_equity_quotes(symbols,force=False):
     symbols=list(dict.fromkeys(str(s).strip().upper() for s in symbols if s))
-    if len(symbols)>30:raise ValueError('Request quotes for no more than 30 visible symbols at a time.')
+    if len(symbols)>400:raise ValueError('Request quotes for no more than 400 F&O stock symbols at a time.')
     if any(not re.fullmatch(r'[A-Z0-9&_.-]{1,40}',s) for s in symbols):raise ValueError('Invalid NSE symbol in quote request.')
     session=nse_market_session()
     if not session.get('open'):
@@ -720,9 +720,14 @@ def summary(as_of=None):
     cloud=cloud_runtime.status(__import__(__name__))
     with connect() as c:
         files=[dict(r) for r in c.execute("SELECT day,segment,filename,rows,imported FROM files WHERE segment IN ('cash','fo') ORDER BY day DESC,segment")]
+        fno_symbols=[r[0] for r in c.execute("""SELECT DISTINCT d.symbol FROM derivatives d
+            JOIN equities e ON e.symbol=d.symbol
+            WHERE d.day=? AND d.kind IN ('FUT','OPT') AND d.expiry>=d.day
+            ORDER BY d.symbol""",(fo.get('latest'),))] if fo.get('latest') else []
     return dict(cash=cash,fo=fo,equity_count=equity_count,data_revision=revision,cloud=cloud,files=files,
         as_of=selected_day,market_dates=available_days,results=results,close_moves=close_moves,
-        watch=watch,purchases=purchases,fo_missing_cash_dates=gaps,today=ist_today().isoformat(),job=dict(JOB),token=TOKEN)
+        watch=watch,purchases=purchases,fo_missing_cash_dates=gaps,fno_symbols=fno_symbols,
+        fno_symbols_date=fo.get('latest'),today=ist_today().isoformat(),job=dict(JOB),token=TOKEN)
 
 class Handler(BaseHTTPRequestHandler):
     def handle(self):
