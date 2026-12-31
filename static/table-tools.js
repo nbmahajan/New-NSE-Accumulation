@@ -45,7 +45,7 @@
   if (!root.document) return;
 
   const entries = new Map();
-  let menu = null, menuAnchor = null, clearAllHandler = null, headerFilterZoomTimer = 0, headerFilterZoomOriginalContent = null;
+  let menu = null, menuAnchor = null, clearAllHandler = null, headerFilterZoomTimer = 0, headerFilterZoomOriginalContent = null, headerFilterMenuScale = 1;
   let floatingHost=null,floatingEntry=null,floatingTable=null,floatingWrapper=null,floatingCloneTable=null,floatingCloneHead=null,floatingFrame=0;
   function defaults() { return {sort:null,filters:{},order:[],defaultOrder:[],widths:{}}; }
   function load(id) {
@@ -57,10 +57,12 @@
   function restorePageZoomAfterHeaderFilter() {
     const nav=root.navigator||{},ios=/iPhone|iPad|iPod/i.test(nav.userAgent||'')||(nav.platform==='MacIntel'&&nav.maxTouchPoints>1);
     if(!ios)return;
-    const viewport=root.document.querySelector('meta[name="viewport"]');if(!viewport)return;
-    const original=headerFilterZoomOriginalContent||viewport.getAttribute('content')||'width=device-width, initial-scale=1',temporary=original.replace(/(?:,\s*maximum-scale\s*=\s*[^,]+)/i,'')+', maximum-scale=1';
+    const viewport=root.document.querySelector('meta[name="viewport"]'),visual=root.visualViewport;if(!viewport||!visual)return;
+    if(visual.scale<=headerFilterMenuScale+0.03)return;
+    const original=headerFilterZoomOriginalContent||viewport.getAttribute('content')||'width=device-width, initial-scale=1',temporary=original.replace(/(?:,\s*maximum-scale\s*=\s*[^,]+)/i,'')+', maximum-scale='+Math.max(1,headerFilterMenuScale);
     headerFilterZoomOriginalContent=original;viewport.setAttribute('content',temporary);if(headerFilterZoomTimer)root.clearTimeout(headerFilterZoomTimer);
-    headerFilterZoomTimer=root.setTimeout(()=>{if(viewport.getAttribute('content')===temporary)viewport.setAttribute('content',original);headerFilterZoomOriginalContent=null;headerFilterZoomTimer=0;},180);
+    const started=Date.now(),finish=()=>{if(visual.scale<=headerFilterMenuScale+0.03||Date.now()-started>=1200){if(viewport.getAttribute('content')===temporary)viewport.setAttribute('content',original);headerFilterZoomOriginalContent=null;headerFilterZoomTimer=0;return}headerFilterZoomTimer=root.setTimeout(finish,50)};
+    headerFilterZoomTimer=root.setTimeout(finish,50);
   }
   function button(label, callback, cls='secondary') {
     const b=document.createElement('button');b.type='button';b.textContent=label;b.className=cls;b.onclick=callback;return b;
@@ -276,15 +278,17 @@
       const values=checks.filter(check=>check.checked).map(check=>check.value);
       if(values.length)entry.settings.filters[column.key]={op:'in',values};
       else delete entry.settings.filters[column.key];
-      refresh(entry);restorePageZoomAfterHeaderFilter();
+      restorePageZoomAfterHeaderFilter();refresh(entry);
     };
     group.onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();apply();}};
     const controls=document.createElement('div');controls.className='category-actions';
-    controls.append(button('Select all',()=>{checks.forEach(check=>check.checked=true);updateCount();}),button('Clear all',()=>{const hadFilter=!!entry.settings.filters[column.key];delete entry.settings.filters[column.key];refresh(entry);if(hadFilter)restorePageZoomAfterHeaderFilter();}));
-    menu.append(controls,group,count,button('Apply selection',apply,'primary'));updateCount();
+    const clear=button('Clear all',()=>{const hadFilter=!!entry.settings.filters[column.key];if(hadFilter)restorePageZoomAfterHeaderFilter();delete entry.settings.filters[column.key];refresh(entry);});clear.addEventListener('pointerdown',()=>{if(entry.settings.filters[column.key])restorePageZoomAfterHeaderFilter()});
+    controls.append(button('Select all',()=>{checks.forEach(check=>check.checked=true);updateCount();}),clear);
+    const applyButton=button('Apply selection',apply,'primary');applyButton.addEventListener('pointerdown',restorePageZoomAfterHeaderFilter);menu.append(controls,group,count,applyButton);updateCount();
   }
   function openMenu(entry,column,anchor) {
     closeMenu();
+    headerFilterMenuScale=Number(root.visualViewport?.scale)||1;
     menuAnchor=anchor;anchor.setAttribute('aria-expanded','true');
     menu=document.createElement('section');menu.className='column-menu';menu.setAttribute('aria-label',column.label+' column controls');
     const title=document.createElement('strong');title.textContent=column.label;menu.append(title);
@@ -306,14 +310,14 @@
         if(!input.checkValidity()){input.reportValidity();return;}
         if(clean(input.value)==='')delete entry.settings.filters[column.key];
         else entry.settings.filters[column.key]={value:input.value,op:operator?.value||'contains'};
-        refresh(entry);restorePageZoomAfterHeaderFilter();
+        restorePageZoomAfterHeaderFilter();refresh(entry);
       };
       input.onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();apply();}};
-      menu.append(button('Apply filter',apply));
+      const applyButton=button('Apply filter',apply);applyButton.addEventListener('pointerdown',restorePageZoomAfterHeaderFilter);menu.append(applyButton);
       }
       const labels=column.type==='number'?['Ascending · smallest first','Descending · largest first']:column.type==='date'?['Ascending · oldest first','Descending · newest first']:['A–Z · alphabetical up','Z–A · alphabetical down'];
       labels.forEach((label,i)=>menu.append(button(label,()=>{entry.settings.sort={key:column.key,direction:i?'desc':'asc'};refresh(entry);})));
-      menu.append(button('Clear this column',()=>{const hadFilter=!!entry.settings.filters[column.key];delete entry.settings.filters[column.key];if(entry.settings.sort?.key===column.key)entry.settings.sort=null;refresh(entry);if(hadFilter)restorePageZoomAfterHeaderFilter();}));
+      const clear=button('Clear this column',()=>{const hadFilter=!!entry.settings.filters[column.key];if(hadFilter)restorePageZoomAfterHeaderFilter();delete entry.settings.filters[column.key];if(entry.settings.sort?.key===column.key)entry.settings.sort=null;refresh(entry);});clear.addEventListener('pointerdown',()=>{if(entry.settings.filters[column.key])restorePageZoomAfterHeaderFilter()});menu.append(clear);
     }
     const order=validOrder(entry),index=order.indexOf(column.key),moves=document.createElement('div');moves.className='column-moves';
     const left=button('← Move left',()=>move(entry,column.key,order[index-1]));left.disabled=index===0;
