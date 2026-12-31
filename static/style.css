@@ -108,3 +108,5 @@
 .stock-chart-line-toggles{display:flex;align-items:center;gap:7px 16px;flex-wrap:wrap;margin:10px 0 4px}.stock-chart-line-toggles label{display:inline-flex;align-items:center;gap:6px;font-size:11px;color:var(--ink);cursor:pointer}.stock-chart-line-toggles input{width:14px;height:14px;margin:0;accent-color:var(--green)}.stock-chart-line-toggles .stock-chart-swatch{flex:0 0 21px}.stock-chart-line-toggles label:has(input:not(:checked)){color:var(--muted);opacity:.72}dialog{overflow-y:auto}
 
 .live-quote-stamp{font-size:12px!important;font-weight:700;color:var(--ink)!important;line-height:1.5;max-width:none;overflow:visible;text-overflow:clip;white-space:normal}
+
+@media(max-width:600px){.column-menu input,.column-menu select{font-size:16px}}

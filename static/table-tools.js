@@ -45,7 +45,7 @@
   if (!root.document) return;
 
   const entries = new Map();
-  let menu = null, menuAnchor = null, clearAllHandler = null, headerFilterZoomTimer = 0, headerFilterZoomOriginalContent = null;
+  let menu = null, menuAnchor = null, clearAllHandler = null;
   let floatingHost=null,floatingEntry=null,floatingTable=null,floatingWrapper=null,floatingCloneTable=null,floatingCloneHead=null,floatingFrame=0;
   function defaults() { return {sort:null,filters:{},order:[],defaultOrder:[],widths:{}}; }
   function load(id) {
@@ -54,14 +54,6 @@
   }
   function persist(entry) { try { localStorage.setItem(prefix+(entry.storageId||entry.id),JSON.stringify(entry.settings)); } catch {} }
   function closeMenu() { if(menu)menu.remove();menu=null;menuAnchor?.setAttribute('aria-expanded','false');menuAnchor=null; }
-  function restorePageZoomAfterHeaderFilter() {
-    const nav=root.navigator||{},ios=/iPhone|iPad|iPod/i.test(nav.userAgent||'')||(nav.platform==='MacIntel'&&nav.maxTouchPoints>1);
-    if(!ios)return;
-    const viewport=root.document.querySelector('meta[name="viewport"]');if(!viewport)return;
-    const original=headerFilterZoomOriginalContent||viewport.getAttribute('content')||'width=device-width, initial-scale=1',temporary=original.replace(/(?:,\s*maximum-scale\s*=\s*[^,]+)/i,'')+', maximum-scale=1';
-    headerFilterZoomOriginalContent=original;viewport.setAttribute('content',temporary);if(headerFilterZoomTimer)root.clearTimeout(headerFilterZoomTimer);
-    headerFilterZoomTimer=root.setTimeout(()=>{if(viewport.getAttribute('content')===temporary)viewport.setAttribute('content',original);headerFilterZoomOriginalContent=null;headerFilterZoomTimer=0;},180);
-  }
   function button(label, callback, cls='secondary') {
     const b=document.createElement('button');b.type='button';b.textContent=label;b.className=cls;b.onclick=callback;return b;
   }
@@ -276,11 +268,11 @@
       const values=checks.filter(check=>check.checked).map(check=>check.value);
       if(values.length)entry.settings.filters[column.key]={op:'in',values};
       else delete entry.settings.filters[column.key];
-      refresh(entry);restorePageZoomAfterHeaderFilter();
+      refresh(entry);
     };
     group.onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();apply();}};
     const controls=document.createElement('div');controls.className='category-actions';
-    controls.append(button('Select all',()=>{checks.forEach(check=>check.checked=true);updateCount();}),button('Clear all',()=>{const hadFilter=!!entry.settings.filters[column.key];delete entry.settings.filters[column.key];refresh(entry);if(hadFilter)restorePageZoomAfterHeaderFilter();}));
+    controls.append(button('Select all',()=>{checks.forEach(check=>check.checked=true);updateCount();}),button('Clear all',()=>{delete entry.settings.filters[column.key];refresh(entry);}));
     menu.append(controls,group,count,button('Apply selection',apply,'primary'));updateCount();
   }
   function openMenu(entry,column,anchor) {
@@ -306,14 +298,14 @@
         if(!input.checkValidity()){input.reportValidity();return;}
         if(clean(input.value)==='')delete entry.settings.filters[column.key];
         else entry.settings.filters[column.key]={value:input.value,op:operator?.value||'contains'};
-        refresh(entry);restorePageZoomAfterHeaderFilter();
+        refresh(entry);
       };
       input.onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();apply();}};
       menu.append(button('Apply filter',apply));
       }
       const labels=column.type==='number'?['Ascending · smallest first','Descending · largest first']:column.type==='date'?['Ascending · oldest first','Descending · newest first']:['A–Z · alphabetical up','Z–A · alphabetical down'];
       labels.forEach((label,i)=>menu.append(button(label,()=>{entry.settings.sort={key:column.key,direction:i?'desc':'asc'};refresh(entry);})));
-      menu.append(button('Clear this column',()=>{const hadFilter=!!entry.settings.filters[column.key];delete entry.settings.filters[column.key];if(entry.settings.sort?.key===column.key)entry.settings.sort=null;refresh(entry);if(hadFilter)restorePageZoomAfterHeaderFilter();}));
+      menu.append(button('Clear this column',()=>{delete entry.settings.filters[column.key];if(entry.settings.sort?.key===column.key)entry.settings.sort=null;refresh(entry);}));
     }
     const order=validOrder(entry),index=order.indexOf(column.key),moves=document.createElement('div');moves.className='column-moves';
     const left=button('← Move left',()=>move(entry,column.key,order[index-1]));left.disabled=index===0;
